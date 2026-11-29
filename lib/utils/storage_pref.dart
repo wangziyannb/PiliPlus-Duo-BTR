@@ -290,6 +290,40 @@ abstract final class Pref {
     return CDNService.backupUrl;
   }
 
+  static bool get threadRipperEnabled =>
+      _setting.get(SettingBoxKey.threadRipperEnabled, defaultValue: true);
+  // 剧集加速 (upstream 2026.10.8.1): on unless switched off.
+  static bool get threadRipperEpisodeEnabled => _setting.get(
+    SettingBoxKey.threadRipperEpisodeEnabled,
+    defaultValue: true,
+  );
+  // Mainland nodes by default, as upstream. The switch picks the CDN pool,
+  // not where the viewer is: upstream recommends mainland nodes for viewers
+  // abroad too, because overseas edges don't cache cold videos and the
+  // multi-thread download makes up for the long route. Overseas nodes are
+  // only for viewers whose route to mainland is poor. Automatic thread count
+  // as upstream.
+  static bool get threadRipperOverseas =>
+      _setting.get(SettingBoxKey.threadRipperOverseas, defaultValue: false);
+  static bool get threadRipperAutoConcurrency => _setting.get(
+    SettingBoxKey.threadRipperAutoConcurrency,
+    defaultValue: true,
+  );
+  static List<String> get threadRipperCustomHosts => List<String>.from(
+    _setting.get(
+      SettingBoxKey.threadRipperCustomHosts,
+      defaultValue: <String>[],
+    ),
+  );
+  static const threadRipperConcurrencyValues = [4, 8, 16, 32, 64, 128];
+  static int get threadRipperConcurrency {
+    final value = _setting.get(
+      SettingBoxKey.threadRipperConcurrency,
+      defaultValue: 8,
+    );
+    return threadRipperConcurrencyValues.contains(value) ? value as int : 8;
+  }
+
   static String get banWordForRecommend =>
       _setting.get(SettingBoxKey.banWordForRecommend, defaultValue: '');
 

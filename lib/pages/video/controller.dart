@@ -609,10 +609,7 @@ class VideoDetailController extends GetxController
       alignment: Alignment.centerLeft,
       child: SlideTransition(
         position: animation.drive(
-          Tween<Offset>(
-            begin: const Offset(-1.0, 0.0),
-            end: Offset.zero,
-          ),
+          Tween<Offset>(begin: const Offset(-1.0, 0.0), end: Offset.zero),
         ),
         child: Padding(
           padding: const EdgeInsets.only(top: 5),
@@ -1008,6 +1005,10 @@ class VideoDetailController extends GetxController
       dataSource: NetworkSource(
         videoSource: url,
         audioSource: source.audioSource,
+        videoCandidates: _ripperEpisodeAllowed ? video.playUrls.toList() : null,
+        audioCandidates: source is NetworkSource
+            ? source.audioCandidates
+            : null,
       ),
       extras: MpvPlan.extrasFor(
         hdr: _hdrQualities.contains(quality),
@@ -1087,6 +1088,12 @@ class VideoDetailController extends GetxController
     return owner == null || owner.tag == heroTag;
   }
 
+  // 剧集加速 (thread-ripper 2026.10.8.1): episodes go through the proxy unless
+  // switched off; DRM and preview-only episodes never do.
+  bool get _ripperEpisodeAllowed =>
+      videoType != VideoType.pgc ||
+      (Pref.threadRipperEpisodeEnabled && !data.isDrm && !data.isPreview);
+
   Future<void> playerInit({
     bool? autoplay,
     bool autoFullScreenFlag = false,
@@ -1108,6 +1115,22 @@ class VideoDetailController extends GetxController
         : NetworkSource(
             videoSource: videoUrl!,
             audioSource: audioUrl,
+            videoCandidates:
+                data.dash != null &&
+                    _ripperEpisodeAllowed &&
+                    videoUrl == VideoUtils.getCdnUrl(firstVideo.playUrls)
+                ? firstVideo.playUrls.toList()
+                : null,
+            audioCandidates: data.dash?.audio
+                ?.where(
+                  (item) =>
+                      item.id == currentAudioQa?.code &&
+                      audioUrl ==
+                          VideoUtils.getCdnUrl(item.playUrls, isAudio: true),
+                )
+                .firstOrNull
+                ?.playUrls
+                .toList(),
           );
     // As they are now: the plan may be asked later, e.g. when the system
     // player fails mid-playback.
@@ -1141,6 +1164,8 @@ class VideoDetailController extends GetxController
       mpvPlan: SystemPlayer.isSupported
           ? (systemInfo) => _mpvPlan(source, video, dashVideos, systemInfo)
           : null,
+      playUrlFetchedAt: isFileSource ? null : _playUrlFetchedAt,
+      refreshPlayUrl: isFileSource ? null : _refreshPlayUrl,
     );
 
     if (isClosed) return;
@@ -1169,6 +1194,17 @@ class VideoDetailController extends GetxController
     }
 
     defaultST = null;
+  }
+
+  // When the playurls in [data] were fetched; null for ones typed in.
+  DateTime? _playUrlFetchedAt;
+
+  // The player calls this once the playurls have expired: 重载视频 at the
+  // position it stopped at.
+  Future<void> _refreshPlayUrl(Duration position) {
+    if (!_ownsPlayer) return Future.value();
+    playedTime = position;
+    return queryVideoUrl(fromReset: true);
   }
 
   bool isQuerying = false;
@@ -1255,6 +1291,7 @@ class VideoDetailController extends GetxController
       data = response;
       // The video is picked again below.
       _profile5Chosen = null;
+      _playUrlFetchedAt = DateTime.now();
       if (data.dash != null) await _supplementVideoQualities();
 
       languages.value = data.language?.items;
@@ -1696,6 +1733,7 @@ class VideoDetailController extends GetxController
 
     playedTime = null;
     defaultST = null;
+    _playUrlFetchedAt = null;
     videoUrl = null;
     audioUrl = null;
 
@@ -1987,6 +2025,7 @@ class VideoDetailController extends GetxController
               _profile5Chosen = null;
               this.videoUrl = videoUrl;
               this.audioUrl = audioUrl;
+              _playUrlFetchedAt = null;
               playerInit();
             },
             child: const Text('确定'),
@@ -2018,13 +2057,15 @@ class VideoDetailController extends GetxController
       String? title;
       try {
         if (isUgc) {
-          title = Get.find<UgcIntroController>(
-            tag: heroTag,
-          ).videoDetail.value.title;
+          title = Get.find<UgcIntroController>(tag: heroTag)
+              .videoDetail
+              .value
+              .title;
         } else {
-          title = Get.find<PgcIntroController>(
-            tag: heroTag,
-          ).videoDetail.value.title;
+          title = Get.find<PgcIntroController>(tag: heroTag)
+              .videoDetail
+              .value
+              .title;
         }
       } catch (_) {}
       if (kDebugMode) {

@@ -140,8 +140,6 @@ switch ($platform.ToLower()) {
         $patches += $BottomSheetAndroidPatch
         $patches += $ScrollViewPatch
         $patches += $NavigatorPatch
-
-        git reset --hard HEAD
     }
     "ios" {
         $patches += $ScrollViewPatch
@@ -149,7 +147,6 @@ switch ($platform.ToLower()) {
         $patches += $NavigatorPatch
     }
     "linux" {
-        git reset --hard HEAD
     }
     "macos" {
     }
@@ -234,7 +231,7 @@ $patches_material = @($ModalBarrierPatchMaterial, $NavigationDrawerPatchMaterial
                     $TabsPatchMaterial, $AppBarNativeBackPatchMaterial, $DialogSafeAreaPatchMaterial,
                     $AppBarStatusBarRowPatchMaterial)
 
-$PubCacheDir = "~/.pub-cache"
+$PubCacheDir = if ($env:PUB_CACHE) { $env:PUB_CACHE } else { "~/.pub-cache" }
 
 switch ($platform.ToLower()) {
     "android" {
@@ -253,18 +250,19 @@ switch ($platform.ToLower()) {
     default {}
 }
 
-try {
-    $MaterialUiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory |
-        Where-Object { $_.Name -like "material_ui-*" } |
-        Select-Object -Last 1
-
-    if ($MaterialUiDir) {
-        Remove-Item -Path $MaterialUiDir.FullName -Recurse -Force
+foreach ($packagePattern in @("material_ui-*", "cupertino_ui-*")) {
+    try {
+        Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory |
+            Where-Object { $_.Name -like $packagePattern } |
+            ForEach-Object {
+                Remove-Item -Path $_.FullName -Recurse -Force
+            }
+    } catch {
     }
-} catch {
 }
 
 flutter pub get
+if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed" }
 
 $MaterialUiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory |
     Where-Object { $_.Name -like "material_ui-*" } |

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:PiliPlus/build_config.dart';
@@ -95,6 +96,11 @@ Future<void> _initAppPath() async {
 
 void main() async {
   ScaledWidgetsFlutterBinding.ensureInitialized();
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks([
+      'Bilibili-thread-ripper',
+    ], await rootBundle.loadString('docs/licenses/bilibili-thread-ripper.txt'));
+  });
   MediaKit.ensureInitialized();
   await _initAppPath();
   try {
@@ -116,8 +122,10 @@ void main() async {
     ..lazyPut(DownloadService.new);
   HttpOverrides.global = _CustomHttpOverrides();
 
-  if (PlatformUtils.isMobile) {
-    if (Platform.isAndroid) MaxScreenSize.init();
+  if (Platform.isAndroid) {
+    MaxScreenSize.init();
+    unawaited(_setupAndroidServices());
+  } else if (PlatformUtils.isMobile) {
     if (Platform.isIOS) {
       await IOSFoldableHelper.init();
       // iPhone Duo 竖状态栏里的返回键，和 Esc 键走同一套逻辑
@@ -155,7 +163,9 @@ void main() async {
 
   FocusManager.instance.addEarlyKeyEventHandler(_onKeyEvent);
 
-  if (PlatformUtils.isMobile) {
+  if (Platform.isAndroid) {
+    _observeAndroidActivity();
+  } else if (PlatformUtils.isMobile) {
     SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
     SystemChrome.setSystemUIOverlayStyle(
       const SystemUiOverlayStyle(
@@ -165,22 +175,7 @@ void main() async {
         systemNavigationBarContrastEnforced: false,
       ),
     );
-    if (Platform.isAndroid) {
-      FlutterDisplayMode.supported.then((mode) {
-        final String? storageDisplay = GStorage.setting.get(
-          SettingBoxKey.displayMode,
-        );
-        DisplayMode? displayMode;
-        if (storageDisplay != null) {
-          displayMode = mode.firstWhereOrNull(
-            (e) => e.toString() == storageDisplay,
-          );
-        }
-        FlutterDisplayMode.setPreferredMode(displayMode ?? DisplayMode.auto);
-      });
-    } else {
-      ScreenBrightnessPlatform.instance.setAutoReset(false);
-    }
+    ScreenBrightnessPlatform.instance.setAutoReset(false);
   }
 
   if (Pref.dynamicColor) {
@@ -236,6 +231,76 @@ void main() async {
         case .transientCallbacks || .midFrameMicrotasks || .persistentCallbacks:
           WidgetsBinding.instance.addPostFrameCallback(show);
       }
+    }
+  }
+}
+
+final _androidActivityObserver = _AndroidActivityObserver();
+
+// Applied once per Activity. `resumed` also fires whenever the window regains
+// focus, so re-applying on every resume would undo the orientation and system
+// bars the player set for fullscreen.
+bool _androidActivitySettingsPending = true;
+
+void _observeAndroidActivity() {
+  WidgetsBinding.instance.addObserver(_androidActivityObserver);
+  if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+    _applyAndroidActivitySettings();
+  }
+}
+
+void _applyAndroidActivitySettings() {
+  if (!_androidActivitySettingsPending) return;
+  _androidActivitySettingsPending = false;
+  unawaited(_applyAndroidActivitySettingsAsync());
+}
+
+Future<void> _applyAndroidActivitySettingsAsync() async {
+  try {
+    final orientationFuture = Pref.horizontalScreen
+        ? fullMode()
+        : portraitUpMode();
+    if (orientationFuture != null) await orientationFuture;
+
+    await SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
+    SystemChrome.setSystemUIOverlayStyle(
+      const SystemUiOverlayStyle(
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarDividerColor: Colors.transparent,
+        statusBarColor: Colors.transparent,
+        systemNavigationBarContrastEnforced: false,
+      ),
+    );
+
+    final modes = await FlutterDisplayMode.supported;
+    final String? storageDisplay = GStorage.setting.get(
+      SettingBoxKey.displayMode,
+    );
+    final displayMode = storageDisplay == null
+        ? null
+        : modes.firstWhereOrNull((mode) => mode.toString() == storageDisplay);
+    await FlutterDisplayMode.setPreferredMode(displayMode ?? DisplayMode.auto);
+  } catch (e) {
+    if (kDebugMode) debugPrint('Android activity settings error: $e');
+  }
+}
+
+Future<void> _setupAndroidServices() async {
+  try {
+    await setupServiceLocator();
+  } catch (e) {
+    if (kDebugMode) debugPrint('Android services init error: $e');
+  }
+}
+
+class _AndroidActivityObserver extends WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _applyAndroidActivitySettings();
+    } else if (state == AppLifecycleState.detached) {
+      // The Activity is gone; a new one needs the settings again.
+      _androidActivitySettingsPending = true;
     }
   }
 }
@@ -372,10 +437,7 @@ class MyApp extends StatelessWidget {
       );
     }
     if (PlatformUtils.isDesktop) {
-      return BackDetector(
-        onBack: _onBack,
-        child: child,
-      );
+      return BackDetector(onBack: _onBack, child: child);
     }
     return child;
   }
