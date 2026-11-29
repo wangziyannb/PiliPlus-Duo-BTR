@@ -39,27 +39,14 @@ ICON = REPO_ROOT / "ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x
 
 TINT_COLOR = "5CB67B"  # 图标的绿色
 
-# 名字里带上维护者，在 AltStore 里和原版 PiliPlus 区分开。
-SOURCE_NAME = "PiliPlus (sssakuya)"
-SOURCE_SUBTITLE = "sssakuya 个人维护版，适配 iPhone Duo"
-SOURCE_DESCRIPTION = (
-    "sssakuya 个人维护的 PiliPlus（加入了 iPhone Duo 适配）的安装源，不是原版 PiliPlus 的源。"
-    "每次在 GitHub 发布新版本后自动更新。"
-)
-
-APP_NAME = "PiliPlus (sssakuya)"
-APP_DEVELOPER = "sssakuya"
-APP_SUBTITLE = "sssakuya 个人维护版，适配 iPhone Duo"
+SOURCE_NAME = "PiliPlus Duo + BTR"
+SOURCE_SUBTITLE = "iPhone Duo 适配与 BTR 点播加速"
+SOURCE_DESCRIPTION = "通过 GitHub Releases 获取组合版的 iOS 更新。"
+APP_NAME = SOURCE_NAME
+APP_SUBTITLE = SOURCE_SUBTITLE
 APP_CATEGORY = "entertainment"
-APP_DESCRIPTION = """\
-这是 sssakuya 个人维护的 PiliPlus，不是原版。PiliPlus 是用 Flutter 开发的 BiliBili 第三方客户端，\
-原作者 bggRGjQaUbCoE。
-
-这个维护版加入了 iPhone Duo（折叠屏 iPhone）适配：合上和展开时自动切换布局，\
-首页的标签栏放进竖状态栏，页面、播放器和直播间都避开竖状态栏。另外还改进了系统播放器\
-播放 HDR 和杜比视界、AirPlay 投原画质等。
-
-相对原版新增的功能和修复，见功能清单：
+APP_DESCRIPTION = """合上和展开时自动切换布局。普通点播支持 BTR 多线程下载，
+系统播放器支持 HDR 和杜比视界。播放信息可查看当前下载路径。
 https://github.com/{repo}/blob/release/FEATURES.md"""
 
 USER_AGENT = "altstore-source-builder"
@@ -236,7 +223,7 @@ def collect_versions(releases: list[dict], cache: Path) -> list[tuple[dict, dict
     """返回 (release, asset, IpaInfo)，新版本在前。跳过草稿、预发布和没有安装包的 Release。"""
     found = []
     for release in releases:
-        if release["draft"] or release["prerelease"]:
+        if release["draft"] or release["prerelease"] or not release["tag_name"].startswith("duo-btr-"):
             continue
         ipas = [a for a in release["assets"] if a["name"].endswith(".ipa")]
         if not ipas:
@@ -291,7 +278,7 @@ def build_source(repo: str, base_url: str, versions: list[tuple[dict, dict, IpaI
     app = {
         "name": APP_NAME,
         "bundleIdentifier": bundle_id,
-        "developerName": APP_DEVELOPER,
+        "developerName": repo.split("/")[0],
         "subtitle": APP_SUBTITLE,
         "localizedDescription": APP_DESCRIPTION.format(repo=repo),
         "iconURL": icon_url,

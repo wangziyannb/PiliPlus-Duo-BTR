@@ -79,7 +79,10 @@ abstract final class Update {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(releaseName, style: const TextStyle(fontSize: 20)),
+                      Text(
+                        '${data['name'] ?? data['tag_name']}',
+                        style: const TextStyle(fontSize: 20),
+                      ),
                       const SizedBox(height: 8),
                       Text('${data['body']}'),
                       TextButton(

@@ -7,6 +7,10 @@
 
 原版本身的功能见 [README](README.md)。
 
+## BTR 点播加速
+
+普通 DASH 视频使用内置 mpv 时可以从多个 CDN 并发取流。播放信息显示已完成的 Range 请求和峰值并发。系统 AVPlayer 负责 HDR 和杜比视界时直连。设置沿用 lemonteaau 版的存储键。
+
 ## iPhone Duo 适配
 
 第一版适配已冻结为 [`iphone-duo-v1`](https://github.com/ShionjiART/PiliPlus/releases/tag/iphone-duo-v1)。

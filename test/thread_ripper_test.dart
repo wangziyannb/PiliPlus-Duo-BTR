@@ -488,6 +488,8 @@ void main() {
       expect(results[1].$2, source.sublist(3, 800001));
       expect(peak, greaterThan(1));
       expect(peak, lessThanOrEqualTo(4));
+      expect(proxy.peakActiveRequests, inInclusiveRange(2, 4));
+      expect(proxy.completedRanges, greaterThan(1));
     },
   );
 
