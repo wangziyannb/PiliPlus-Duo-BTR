@@ -1,19 +1,28 @@
 # PiliPlus Duo + BTR
 
-面向 iPhone Duo 的 PiliPlus 集成版，合并 [ShionjiArt 的 Duo 布局和播放器](https://github.com/ShionjiArt/PiliPlus) 与 [lemonteaau 的 BTR 多线程点播](https://github.com/lemonteaau/PiliPlus)。PiliPlus 沿用 GPL-3.0。BTR 的 MIT 声明见 [下载层许可](docs/licenses/bilibili-thread-ripper.txt)。
+这是为 iPhone Duo 适配的哔哩哔哩第三方客户端。你可以刷推荐和动态、看视频和直播、发弹幕。这个版本把 ShionjiArt 的折叠屏布局和 lemonteaau 的「B 站线程撕裂者」放进了同一个 App，合上手机单手刷视频，展开后继续看，海外点播也可以用多线程加载。
 
-## SideStore 安装和备份
+## 在 iPhone Duo 上看视频
 
-首次覆盖前，可在旧版的「关于 → 导入/导出设置」导出 JSON。「导入/导出所有数据」可额外导出账号等信息，请将个人备份保存在仓库之外。保留旧 App，在 SideStore 的 My Apps 点加号选择未签名 IPA，沿用原 Apple ID 和 Bundle ID。应用原始标识为 `com.lemontea.piliplus`。如有需要，在新版「关于 → 导入/导出设置」导入个人 JSON 并重启。
+- **随开合切换布局。** 合上时，导航和返回按钮可以放进竖向状态栏；展开后，动态流切换为双列，视频页用更宽的区域显示相关内容。开合或旋转时会保留当前页面。
+- **HDR 和杜比视界。** 默认使用 iOS 系统播放器显示 HDR 和杜比视界，支持画中画和 AirPlay。普通点播默认使用内置 mpv 播放器。
 
-在普通在线视频的「播放信息」里检查 mpv 的下载路径、完成的 Range 请求数和峰值并发。系统 AVPlayer 的 HDR、杜比视界、本地文件和直播另走自己的播放路径。
+## B 站线程撕裂者
 
-## 同步和发布
+内置播放器可以把点播视频拆成多个片段，同时从可用的 B 站 CDN 节点下载，改善海外或高延迟网络下的缓冲。在「设置 → 音视频设置 → 线程撕裂者」中，可以选择节点、调整并发数，也可以让 App 自动调整。普通视频和符合条件的番剧都支持加速。
 
-1. 在自己的 GitHub 仓库推送完整的 `release` 分支历史，设为默认分支。启用 Actions，将 Pages 的构建来源设为 GitHub Actions。
-2. 在 Actions 权限中允许创建拉取请求。为定时同步配置 `SYNC_TOKEN` 时，使用仅限本仓库、有 Contents、Pull requests 和 Workflows 写权限的令牌，可推送包含工作流更新的上游提交并正常触发 PR 检查。未配置时使用仓库的内置 token，部分工作流变更可能需手工推送。
-3. **Sync upstream releases** 每日检查两个上游的最新正式版本，也能手动运行。每个新来源创建独立 PR。用 **Create a merge commit** 合入并保留双亲历史。若 GitHub 显示冲突，在对应的 sync 分支合入 release，处理冲突后推送，重新通过 Check。
-4. **iOS Release** 手动运行默认只生成测试 IPA artifact。在真机验收后，将仓库 Actions 变量 `AUTO_RELEASE` 设为 `true`。release 分支的 push 通过 Check、新版有 App 改动后，工作流构建未签名 IPA，在 Releases 发布 IPA 与 SHA-256，更新 Pages 的 `altstore.json`。正式包的更新地址从 `GITHUB_REPOSITORY` 注入。本地测试包由 SideStore 手动更新。
-5. 添加源地址 `https://<账号>.github.io/<仓库名>/altstore.json`。GitHub Release 记录纳入的两个上游 tag 和 commit。
+想确认某个视频有没有用上加速，可以打开「播放信息」。mpv 会显示已完成的 Range 请求数和峰值并发；使用系统播放器看 HDR 或杜比视界时，视频走直连。
 
-构建使用 pubspec 指定的 Flutter、上游 iOS 补丁和 Xcode 27.2。构建号取自完整 Git 历史的提交计数。
+## 安装
+
+**通过 SideStore 订阅更新**　在 iPhone 上打开安装页，点「添加到 SideStore」，然后选择 **PiliPlus Duo + BTR** 安装。也可以在 Sources（来源）中粘贴下方地址。[打开安装页](https://wangziyannb.github.io/PiliPlus-Duo-BTR/)
+
+```text
+https://wangziyannb.github.io/PiliPlus-Duo-BTR/altstore.json
+```
+
+**手动安装 IPA**　在 iPhone 上下载最新版本的 `.ipa` 到「文件」，打开 SideStore，在 My Apps 点右上角的 `+`，选择刚下载的文件。已经安装 lemonteaau 版的用户可以用同一 Apple ID 覆盖安装，沿用原有设置。[下载最新 IPA](https://github.com/wangziyannb/PiliPlus-Duo-BTR/releases/latest)
+
+## 项目来源
+
+本项目基于 PiliPlus，保留两条分支的贡献。PiliPlus 采用 GPL-3.0，线程撕裂者下载核心沿用 MIT 许可。[PiliPlus 原版](https://github.com/bggRGjQaUbCoE/PiliPlus) · [ShionjiArt 的 Duo 适配](https://github.com/ShionjiArt/PiliPlus) · [lemonteaau 的 BTR 集成](https://github.com/lemonteaau/PiliPlus) · [BTR 许可](docs/licenses/bilibili-thread-ripper.txt)

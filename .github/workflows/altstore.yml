@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  pages: read
 
 # Release 事件只负责转发，单独一组；其余的共用一组，避免同时部署。
 concurrency:
