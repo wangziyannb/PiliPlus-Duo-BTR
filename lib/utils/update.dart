@@ -26,10 +26,6 @@ abstract final class Update {
   // 检查更新
   static Future<void> checkUpdate([bool isAuto = true]) async {
     if (kDebugMode) return;
-    if (Constants.repository.isEmpty) {
-      if (!isAuto) SmartDialog.showToast('本地测试版，请在 SideStore 安装更新');
-      return;
-    }
     SmartDialog.dismiss();
     try {
       final res = await Request().get(

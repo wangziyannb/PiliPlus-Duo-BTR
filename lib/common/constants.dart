@@ -1,9 +1,7 @@
 abstract final class Constants {
   static const appName = 'PiliPlus';
-  static const repository = String.fromEnvironment('pili.repo');
-  static const sourceCodeUrl = repository == ''
-      ? 'https://github.com/ShionjiArt/PiliPlus'
-      : 'https://github.com/$repository';
+  static const repository = 'wangziyannb/PiliPlus-Duo-BTR';
+  static const sourceCodeUrl = 'https://github.com/$repository';
   static const sourceCodeBranch = 'release';
 
   // 27eb53fc9058f8c3  移动端 Android

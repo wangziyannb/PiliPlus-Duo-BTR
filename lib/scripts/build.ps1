@@ -33,12 +33,13 @@ try {
         'pili.code' = $versionCode
         'pili.hash' = $commitHash
         'pili.time' = $buildTime
-        'pili.repo' = [string]$env:GITHUB_REPOSITORY
     }
 
     $data | ConvertTo-Json -Compress | Out-File 'pili_release.json' -Encoding UTF8
 
-    Add-Content -Path $env:GITHUB_ENV -Value "version=$customVersionName+$versionCode"
+    if ($env:GITHUB_ENV) {
+        Add-Content -Path $env:GITHUB_ENV -Value "version=$customVersionName+$versionCode"
+    }
 }
 catch {
     Write-Error "Prebuild Error: $($_.Exception.Message)"

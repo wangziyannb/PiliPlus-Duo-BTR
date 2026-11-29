@@ -153,7 +153,7 @@ Commit Hash: ${BuildConfig.commitHash}''',
               style: const TextStyle(fontSize: 14),
             ),
             leading: const Icon(Icons.info_outline),
-            onTap: Constants.repository.isEmpty
+            onTap: BuildConfig.commitHash == 'N/A'
                 ? null
                 : () => PageUtils.launchURL(
                     '${Constants.sourceCodeUrl}/commit/${BuildConfig.commitHash}',
