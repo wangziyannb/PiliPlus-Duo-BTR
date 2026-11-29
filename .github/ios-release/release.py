@@ -19,9 +19,11 @@ def run(*args):
 def plan(sha, prev):
     version = re.search(r"^version:\s*([\d.]+)", run("git", "show", f"{sha}:pubspec.yaml"), re.M)[1]
     build = run("git", "rev-list", "--count", sha)
-    changed = not prev or (subprocess.run(
-        ["git", "merge-base", "--is-ancestor", prev, sha], check=False
-    ).returncode == 0 and bool(run("git", "diff", "--name-only", prev, sha, "--", *APP_PATHS)))
+    changed = not prev
+    if prev and subprocess.run(["git", "merge-base", "--is-ancestor", prev, sha]).returncode == 0:
+        # Publish merged releases even when the upstream tag changes only metadata.
+        merged = run("git", "rev-list", "--first-parent", "--merges", "--max-count=1", f"{prev}..{sha}")
+        changed = bool(merged or run("git", "diff", "--name-only", prev, sha, "--", *APP_PATHS))
     values = dict(sha=sha, prev_tag=prev, tag=f"duo-btr-{version}-{build}",
                   title=f"PiliPlus Duo + BTR {version} ({build})", version=version,
                   release=str(changed).lower())
