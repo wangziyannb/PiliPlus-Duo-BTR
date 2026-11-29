@@ -63,6 +63,11 @@ jobs:
         with:
           ref: ${{ env.SHA }}
           fetch-depth: 0
+      # Native asset hooks start with a filtered environment and run xcrun.
+      - name: Select the SDK for native build hooks
+        run: |
+          sudo xcode-select --switch "$DEVELOPER_DIR"
+          xcrun --sdk iphoneos --show-sdk-version
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
