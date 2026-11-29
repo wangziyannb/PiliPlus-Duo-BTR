@@ -12,7 +12,13 @@ try {
     $updatedContent = foreach ($line in (Get-Content -Path 'pubspec.yaml' -Encoding UTF8)) {
         if ($line -match '^\s*version:\s*([\d\.]+)') {
             $versionName = $matches[1]
-            "version: $versionName+$versionCode"
+            $bundleVersion = $versionName
+            if ($Arg -eq 'iOS') {
+                # SideStore compares stable releases by major.minor.patch.
+                $upstreamVersion = [version]$versionName
+                $bundleVersion = "$($upstreamVersion.Major).$($upstreamVersion.Minor).$versionCode"
+            }
+            "version: $bundleVersion+$versionCode"
         }
         else {
             $line

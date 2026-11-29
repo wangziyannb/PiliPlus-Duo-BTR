@@ -12,7 +12,10 @@ ditto build/ios/iphoneos/Runner.app "$stage/Payload/Runner.app"
 app="$stage/Payload/Runner.app"
 plist="$app/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" == com.lemontea.piliplus ]]
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" == "$(git rev-list --count "$sha")" ]]
+build=$(git rev-list --count "$sha")
+version_series=$(git show "$sha:pubspec.yaml" | sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+)\..*/\1/p')
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" == "$build" ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "$version_series.$build" ]]
 while IFS= read -r -d '' framework; do
   codesign --force --sign - --preserve-metadata=identifier,entitlements "$framework"
   codesign --verify "$framework"
