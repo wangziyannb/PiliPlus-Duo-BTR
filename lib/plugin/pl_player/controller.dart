@@ -857,6 +857,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _refreshPlayUrl = refreshPlayUrl;
       _playUrlRefused = false;
       _refreshingPlayUrl = false;
+      _ripperLost = false;
       // 初始化数据加载状态
       dataStatus.value = DataStatus.loading;
       // 初始化全屏方向
@@ -981,23 +982,41 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> Function(Duration position)? _refreshPlayUrl;
   bool _playUrlRefused = false;
   bool _refreshingPlayUrl = false;
+  // The ripper proxy lost its port; only a new proxy serves the media again.
+  bool _ripperLost = false;
 
   /// Fetches new playurls and reopens at [position] when the current ones
-  /// have expired or the CDN refused them. Returns whether a refresh is
-  /// pending, in which case the caller must not play the old ones.
+  /// have expired, the CDN refused them or the proxy serving them is gone.
+  /// Returns whether a refresh is pending, in which case the caller must not
+  /// play the old ones.
   ///
   /// Paused, the position listeners keep [position] until the reopen. Left
   /// playing, the buffer covers the fetch and the reopen continues from where
   /// playback has got to by then.
   bool _refreshPlayUrlIfStale(Duration position, {bool pause = true}) {
     final fetchedAt = _playUrlFetchedAt;
-    final refresh = _refreshPlayUrl;
-    if (fetchedAt == null || refresh == null) return false;
-    if (_refreshingPlayUrl) return true;
-    if (!_playUrlRefused &&
+    if (fetchedAt == null) return false;
+    if (!_refreshingPlayUrl &&
+        !_playUrlRefused &&
+        !_ripperLost &&
         DateTime.now().difference(fetchedAt) < _playUrlLifetime) {
       return false;
     }
+    return _reloadAt(
+      position,
+      pause: pause,
+      message: _ripperLost ? '播放连接已断开，正在重新加载' : '播放地址已过期，正在刷新',
+    );
+  }
+
+  bool _reloadAt(
+    Duration position, {
+    required bool pause,
+    required String message,
+  }) {
+    final refresh = _refreshPlayUrl;
+    if (refresh == null) return false;
+    if (_refreshingPlayUrl) return true;
     _refreshingPlayUrl = true;
     if (pause) {
       if (usingSystemPlayer.value) {
@@ -1006,10 +1025,58 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _videoPlayerController?.pause();
       }
     }
-    SmartDialog.showToast('播放地址已过期，正在刷新');
+    SmartDialog.showToast(message);
     refresh(position).whenComplete(() => _refreshingPlayUrl = false).ignore();
     return true;
   }
+
+  // iOS takes the sockets of a suspended app: pause, let the screen lock,
+  // and on resuming mpv finds the proxy's port refusing its reconnects; the
+  // picture freezes, then both tracks end and autoplay moves on. Check the
+  // port before mpv needs it, and listen on it again if it is gone.
+  Future<void> _reviveRipperProxy() async {
+    final proxy = _ripperProxy;
+    if (proxy == null || _ripperLost) return;
+    final generation = _ripperGeneration;
+    if (await proxy.revive() || generation != _ripperGeneration) return;
+    _ripperLost = true;
+    // When paused, the next play() reopens.
+    if (playerStatus.isPlaying) {
+      _refreshPlayUrlIfStale(
+        _videoPlayerController?.state.position ?? Duration.zero,
+        pause: false,
+      );
+    }
+  }
+
+  /// The app is in the foreground again, maybe after being suspended.
+  void onAppResumed() => _reviveRipperProxy().ignore();
+
+  // A track whose bytes stop coming ends early, and once both have ended mpv
+  // reports the end of the video: the picture had frozen, and autoplay then
+  // moves on to the next one. Reopen where playback stopped instead, once
+  // per spot; a second early end there is taken as the real one.
+  (int?, Duration)? _earlyEnd;
+  bool _recoverEarlyEnd(Player player) {
+    if (isLive || dataSource is FileSource || _refreshPlayUrl == null) {
+      return false;
+    }
+    final position = player.state.position;
+    final duration = player.state.duration;
+    if (duration <= Duration.zero ||
+        duration - position < const Duration(seconds: 5)) {
+      return false;
+    }
+    if (_refreshingPlayUrl) return true;
+    if (_earlyEnd case (final cid, final at)
+        when cid == this.cid && (position - at).abs() < _earlyEndSpot) {
+      return false;
+    }
+    _earlyEnd = (cid, position);
+    return _reloadAt(position, pause: false, message: '播放中断，正在重新加载');
+  }
+
+  static const _earlyEndSpot = Duration(seconds: 5);
 
   void _onPlayUrlRefused() {
     final fetchedAt = _playUrlFetchedAt;
@@ -1548,12 +1615,21 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           .then((_) => _systemPlayer?.play());
     }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
-      var media = ctr.current.last;
-      if (!isLive) media = media.copyWith(start: ctr.state.position);
-      _ripperRestarting = true;
-      return ctr.open(media, play: true);
+      return _reopen(ctr);
     }
     return null;
+  }
+
+  Future<void> _reopen(Player ctr) async {
+    // The media's proxy URLs only work while the proxy keeps its port.
+    final generation = _ripperGeneration;
+    await _reviveRipperProxy();
+    if (generation != _ripperGeneration || ctr.current.isEmpty) return;
+    if (_refreshPlayUrlIfStale(ctr.state.position, pause: false)) return;
+    var media = ctr.current.last;
+    if (!isLive) media = media.copyWith(start: ctr.state.position);
+    _ripperRestarting = true;
+    return ctr.open(media, play: true);
   }
 
   // 开始播放
@@ -1643,7 +1719,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _subscriptions = [
       stream.playing.listen(_onPlayingChanged),
       stream.completed.listen((bool completed) {
-        if (completed) _onCompleted();
+        if (!completed || usingSystemPlayer.value) return;
+        if (!_recoverEarlyEnd(player)) _onCompleted();
       }),
       stream.position.listen((position) {
         _ripperProxy?.autoConcurrency?.buffer(
@@ -1689,6 +1766,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             Timer(const Duration(milliseconds: 3000), refreshPlayer);
           }
           return;
+        }
+        // mpv reconnecting to a proxy port the system took, e.g. on resuming
+        // after the app was suspended. It tries again within seconds.
+        if (event.startsWith('tcp: Connection to tcp://127.0.0.1:')) {
+          _reviveRipperProxy().ignore();
         }
         if (event.startsWith("Failed to open https://") ||
             // thread-ripper serves DASH through its loopback proxy
@@ -1831,6 +1913,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> seekTo(Duration position) async {
     if (_playerCount == 0) return;
     // A seek outside the buffer needs new requests. When paused, play() does.
+    final generation = _ripperGeneration;
+    await _reviveRipperProxy();
+    if (generation != _ripperGeneration || _playerCount == 0) return;
     if (playerStatus.isPlaying && _refreshPlayUrlIfStale(position)) return;
 
     _heartDuration = position.inSeconds;
@@ -1957,12 +2042,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_playerCount == 0) return;
     // 播放时自动隐藏控制条
     if (hideControls) controls = false;
+    // Also the way back from the lock screen's play button, while the app
+    // stays in the background.
+    final generation = _ripperGeneration;
+    await _reviveRipperProxy();
+    if (generation != _ripperGeneration || _playerCount == 0) return;
     if (_refreshPlayUrlIfStale(repeat ? Duration.zero : currentPosition)) {
       return;
     }
     // repeat为true，将从头播放
     if (repeat) {
       await seekTo(Duration.zero);
+      if (generation != _ripperGeneration || _playerCount == 0) return;
     }
 
     if (usingSystemPlayer.value) {
@@ -2120,8 +2211,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
     if (!isLive && isCompleted) {
-      await seekTo(Duration.zero);
-      await play(hideControls: false);
+      await play(repeat: true, hideControls: false);
     } else if (_enginePlaying) {
       await pause();
     } else {

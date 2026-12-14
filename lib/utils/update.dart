@@ -42,6 +42,8 @@ abstract final class Update {
         }
         return;
       }
+      // 同一上游版本可能有多个 Duo + BTR 包，只跳过用户选中的发布。
+      final skipKey = '${data['tag_name']}';
       final int latest =
           DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/ 1000;
       // 安装包先编译、后发布，Release 的创建时间总晚于编译时间。安装包文件名带
@@ -58,6 +60,9 @@ abstract final class Update {
         if (!isAuto) {
           SmartDialog.showToast('已是最新版本');
         }
+      } else if (isAuto &&
+          GStorage.setting.get(SettingBoxKey.skippedUpdateVersion) == skipKey) {
+        return;
       } else {
         SmartDialog.show(
           animationType: SmartAnimationType.centerFade_otherSlide,
@@ -106,6 +111,20 @@ abstract final class Update {
                       style: TextStyle(color: colorScheme.outline),
                     ),
                   ),
+                TextButton(
+                  onPressed: () {
+                    SmartDialog.dismiss();
+                    GStorage.setting.put(
+                      SettingBoxKey.skippedUpdateVersion,
+                      skipKey,
+                    );
+                    SmartDialog.showToast('已跳过 $skipKey，有更新的版本时再提醒');
+                  },
+                  child: Text(
+                    '跳过此版本',
+                    style: TextStyle(color: colorScheme.outline),
+                  ),
+                ),
                 TextButton(
                   onPressed: SmartDialog.dismiss,
                   child: Text(
