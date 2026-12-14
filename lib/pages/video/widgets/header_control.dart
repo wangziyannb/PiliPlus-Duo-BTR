@@ -159,10 +159,18 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
 
   List<Widget>? get timeBatteryWidgets {
     if (_showCurrTime) {
-      final format =
-          _inlineMode != null && !MediaQuery.alwaysUse24HourFormatOf(context)
+      final compact = _inlineMode != null;
+      final format = compact && !MediaQuery.alwaysUse24HourFormatOf(context)
           ? _format12
           : _format;
+      final style = compact
+          ? const TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: Colors.white,
+              shadows: [Shadow(color: Colors.black54, blurRadius: 2)],
+            )
+          : const TextStyle(color: Colors.white, fontSize: 13);
       return [
         if (_showBatteryLevel)
           Obx(() {
@@ -171,10 +179,10 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
               return const SizedBox.shrink();
             }
             return Padding(
-              padding: const EdgeInsets.only(right: 10),
+              padding: EdgeInsets.only(right: compact ? 4 : 10),
               child: Text(
                 '$batteryLevel%',
-                style: const TextStyle(color: Colors.white, fontSize: 13),
+                style: style,
               ),
             );
           }),
@@ -185,10 +193,8 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
               time,
               semanticsLabel: '当前时间 $time',
               maxLines: 1,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13,
-                fontFeatures: [FontFeature.tabularFigures()],
+              style: style.copyWith(
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             );
           },
@@ -1815,26 +1821,13 @@ class HeaderControlState extends State<HeaderControl>
     }
 
     final status = timeBatteryWidgets;
-    final centerClock = inlineMode != null && title == null && status != null;
+    final inlineClock = inlineMode != null && status != null;
     return Padding(
-      padding: centerClock
-          ? const EdgeInsets.only(top: 12, bottom: 6)
-          : const EdgeInsets.symmetric(vertical: 12),
+      padding: const EdgeInsets.symmetric(vertical: 12),
       child: Column(
         mainAxisSize: .min,
         children: [
           PlayerBar(
-            center: centerClock
-                ? IgnorePointer(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 5),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Row(mainAxisSize: .min, children: status),
-                      ),
-                    ),
-                  )
-                : null,
             left: Row(
               mainAxisSize: .min,
               children: [
@@ -1869,12 +1862,24 @@ class HeaderControlState extends State<HeaderControl>
                       onPressed: plPlayerController.onCloseAll,
                     ),
                   ),
+                if (inlineClock)
+                  IgnorePointer(
+                    child: Container(
+                      constraints: const BoxConstraints(minWidth: btnWidth),
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Row(
+                        mainAxisSize: .min,
+                        mainAxisAlignment: .center,
+                        children: status,
+                      ),
+                    ),
+                  ),
               ],
             ),
             right: Row(
               mainAxisSize: .min,
               children: [
-                if (!centerClock) ...?status,
+                if (!inlineClock) ...?status,
                 if (PlatformUtils.isDesktop && !plPlayerController.isDesktopPip)
                   Obx(() {
                     final isAlwaysOnTop =

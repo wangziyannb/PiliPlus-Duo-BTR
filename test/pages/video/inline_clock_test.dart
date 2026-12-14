@@ -69,6 +69,24 @@ void main() {
     (w) => w is Text && (w.semanticsLabel?.startsWith('当前时间 ') ?? false),
   );
 
+  final home = find.byTooltip('返回主页');
+
+  void expectInlinePosition(WidgetTester tester) {
+    final rect = tester.getRect(clock);
+    final homeRect = tester.getRect(home);
+    expect(tester.widget<Text>(clock).style!.fontSize, 11);
+    expect(rect.center.dy, closeTo(homeRect.center.dy, 0.01));
+    expect(rect.left, greaterThan(homeRect.right));
+    expect(rect.right, lessThan(tester.getRect(find.byTooltip('听音频')).left));
+    expect(tester.getSize(find.byType(PlayerBar)).height, 34);
+    for (final button in find.byType(IconButton).evaluate()) {
+      expect(
+        rect.overlaps(tester.getRect(find.byWidget(button.widget))),
+        isFalse,
+      );
+    }
+  }
+
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     dir = await Directory.systemTemp.createTemp('inline-clock');
@@ -145,6 +163,7 @@ void main() {
     await tester.pumpWidget(page(hidden: false));
     expect(clock, findsNothing);
     for (final (width, portrait, inset) in [
+      (466.0, true, 88.0),
       (420.0, true, 84.0),
       (626.0, true, 0.0),
       (465.0, false, 0.0),
@@ -159,16 +178,11 @@ void main() {
       );
       expect(clock, findsOneWidget);
       expect(tester.widget<Text>(clock).data, matches(RegExp(r'^\d\d:\d\d$')));
+      expectInlinePosition(tester);
       final rect = tester.getRect(clock);
       final bar = tester.getRect(find.byType(PlayerBar));
       expect(bar.contains(rect.center), isTrue);
       expect(rect.right, lessThanOrEqualTo(bar.right));
-      for (final button in find.byType(IconButton).evaluate()) {
-        expect(
-          rect.overlaps(tester.getRect(find.byWidget(button.widget))),
-          isFalse,
-        );
-      }
       expect(tester.takeException(), isNull);
     }
     expect(batteryReads, 0);
@@ -186,9 +200,10 @@ void main() {
       tester.widget<Text>(clock).data,
       matches(RegExp(r'^\d{1,2}:\d\d [AP]M$')),
     );
+    expectInlinePosition(tester);
     expect(
-      tester.getCenter(clock).dx,
-      tester.getCenter(find.byType(PlayerBar)).dx,
+      tester.getRect(clock).left - tester.getRect(home).right,
+      lessThan(10),
     );
     final frame = tester.getRect(find.byType(AppBarAni));
     player.showControls.value = false;
@@ -220,6 +235,11 @@ void main() {
     expect(clock, findsOneWidget);
     expect(find.text('73%'), findsOneWidget);
     expect(batteryReads, 1);
+    expectInlinePosition(tester);
+    expect(
+      tester.getRect(find.text('73%')).left,
+      greaterThan(tester.getRect(home).right),
+    );
     expect(
       tester.getRect(clock).overlaps(tester.getRect(find.text('73%'))),
       isFalse,
@@ -228,6 +248,7 @@ void main() {
     await tester.pumpWidget(page(width: 780, portrait: false));
     expect(clock, findsOneWidget);
     expect(find.text('73%'), findsNothing);
+    expect(tester.widget<Text>(clock).style!.fontSize, 13);
     await tester.pumpWidget(page());
     expect(clock, findsNothing);
     player.isFullScreen.value = false;
@@ -279,47 +300,31 @@ void main() {
   });
 
   testWidgets(
-    'a crowded bar keeps its button sizes and moves the clock below',
-    (
-      tester,
-    ) async {
-      const left = Key('left');
-      const right = Key('right');
-      const time = Key('time');
-      Widget bar(double width) => Center(
-        child: SizedBox(
-          width: width,
-          child: const PlayerBar(
-            left: SizedBox(key: left, width: 84, height: 34),
-            right: SizedBox(key: right, width: 252, height: 34),
-            center: SizedBox(key: time, width: 50, height: 16),
-          ),
-        ),
+    'the compact time stays beside home on a wide player with a title',
+    (tester) async {
+      video.horizontalScreen = false;
+      await tester.pumpWidget(page(width: 780, portrait: false));
+      expectInlinePosition(tester);
+      expect(
+        tester.getRect(clock).left - tester.getRect(home).right,
+        lessThan(10),
       );
-      for (final width in [626.0, 420.0, 386.0, 375.0, 280.0]) {
-        await tester.pumpWidget(bar(width));
-        final rect = tester.getRect(find.byKey(time));
-        final bounds = tester.getRect(find.byType(PlayerBar));
-        expect(rect.width, 50);
-        expect(bounds.contains(rect.center), isTrue);
-        if (width >= 386) {
-          expect(rect.center.dy, bounds.center.dy);
-          expect(
-            rect.left,
-            greaterThanOrEqualTo(tester.getRect(find.byKey(left)).right),
-          );
-          expect(
-            rect.right,
-            lessThanOrEqualTo(tester.getRect(find.byKey(right)).left),
-          );
-        } else {
-          expect(rect.top, bounds.top + 34);
-          expect(rect.center.dx, bounds.center.dx);
-        }
-        if (width >= 336) {
-          expect(tester.getRect(find.byKey(right)).width, 252);
-        }
-      }
+      expect(
+        tester.getRect(clock).right,
+        lessThan(tester.getRect(find.text('日落').first).left),
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'landscape controls stay clear of the clock when the title has no room',
+    (tester) async {
+      video.horizontalScreen = false;
+      await tester.pumpWidget(page(width: 420, portrait: false, use24h: false));
+      expectInlinePosition(tester);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 }

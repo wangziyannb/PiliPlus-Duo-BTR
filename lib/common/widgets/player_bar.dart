@@ -18,11 +18,10 @@
 import 'dart:math' as math;
 
 import 'package:PiliPlus/common/widgets/slotted_layout_helper.dart';
-import 'package:flutter/rendering.dart'
-    show BoxHitTestResult, TransformLayer, BoxParentData;
+import 'package:flutter/rendering.dart' show BoxHitTestResult, TransformLayer;
 import 'package:flutter/widgets.dart';
 
-enum PlayerBarType { left, right, title, center }
+enum PlayerBarType { left, right, title }
 
 class PlayerBar
     extends SlottedMultiChildRenderObjectWidget<PlayerBarType, RenderBox> {
@@ -31,15 +30,11 @@ class PlayerBar
     required this.left,
     required this.right,
     this.title,
-    this.center,
-  }) : assert(title == null || center == null);
+  });
 
   final Widget left;
   final Widget right;
   final Widget? title;
-
-  /// A compact readout. Keep the buttons in place when it needs a second row.
-  final Widget? center;
 
   @override
   RenderPlayerBar createRenderObject(BuildContext context) {
@@ -51,7 +46,6 @@ class PlayerBar
     .left => left,
     .right => right,
     .title => title,
-    .center => center,
   };
 
   @override
@@ -65,7 +59,6 @@ class RenderPlayerBar extends RenderBox
   RenderBox get left => childForSlot(.left)!;
   RenderBox get right => childForSlot(.right)!;
   RenderBox? get title => childForSlot(.title);
-  RenderBox? get center => childForSlot(.center);
 
   @override
   Iterable<PlayerBarType> get slots => PlayerBarType.values;
@@ -77,93 +70,46 @@ class RenderPlayerBar extends RenderBox
     _transform = null;
     final maxWidth = constraints.maxWidth;
 
-    final title = this.title;
-    if (title != null) {
-      final c = constraints.loosen();
-      final left = this.left..layout(c, parentUsesSize: true);
-      final right = this.right..layout(c, parentUsesSize: true);
-      final leftSize = left.size;
-      final rightSize = right.size;
-
-      title.layout(
-        BoxConstraints(
-          maxWidth: math.max(0, maxWidth - leftSize.width - rightSize.width),
-        ),
-        parentUsesSize: true,
-      );
-
-      final titleSize = title.size;
-      final height = math.max(
-        math.max(leftSize.height, rightSize.height),
-        titleSize.height,
-      );
-
-      setOffset(left, Offset(0, (height - leftSize.height) / 2));
-      setOffset(
-        right,
-        Offset(maxWidth - rightSize.width, (height - rightSize.height) / 2),
-      );
-      setOffset(title, Offset(leftSize.width, (height - titleSize.height) / 2));
-
-      size = constraints.constrainDimensions(maxWidth, height);
-      return;
-    }
-
-    // A tight parent width applies to the bar, not to each button group.
+    // Measure the buttons and clock together. A title only gets the space left
+    // between them, even if the buttons need to scale down on a narrow player.
     final c = constraints.copyWith(minWidth: 0, maxWidth: .infinity);
     final left = this.left..layout(c, parentUsesSize: true);
     final right = this.right..layout(c, parentUsesSize: true);
+    final totalWidth = left.size.width + right.size.width;
+    var height = math.max(left.size.height, right.size.height);
 
-    final leftSize = left.size;
-    final rightSize = right.size;
-
-    final leftParentData = left.parentData as BoxParentData;
-    final rightParentData = right.parentData as BoxParentData;
-
-    final leftWidth = leftSize.width;
-    final rightWidth = rightSize.width;
-    final totalWidth = leftWidth + rightWidth;
-    var height = math.max(leftSize.height, rightSize.height);
-    var extraHeight = 0.0;
-    if (center case final readout?) {
-      readout.layout(constraints.loosen(), parentUsesSize: true);
-      final width = readout.size.width;
-      final readoutHeight = readout.size.height;
-      final middle = (maxWidth - width) / 2;
-      final lastStart = maxWidth - rightWidth - width;
-      if (leftWidth <= lastStart) {
-        final x = middle.clamp(leftWidth, lastStart);
-        height = math.max(height, readoutHeight);
-        setOffset(readout, Offset(x, (height - readoutHeight) / 2));
-      } else {
-        // Keep the readout legible even if the buttons themselves must scale.
-        setOffset(readout, Offset(middle, height));
-        extraHeight = readoutHeight;
-      }
-    }
-    size = constraints.constrainDimensions(maxWidth, height + extraHeight);
-
-    leftParentData.offset = Offset(0.0, (height - leftSize.height) / 2);
-    if (totalWidth <= maxWidth) {
-      rightParentData.offset = Offset(
-        maxWidth - rightWidth,
-        (height - rightSize.height) / 2,
+    final title = this.title;
+    if (title != null) {
+      title.layout(
+        BoxConstraints(maxWidth: math.max(0, maxWidth - totalWidth)),
+        parentUsesSize: true,
       );
-    } else {
+      height = math.max(height, title.size.height);
+      setOffset(
+        title,
+        Offset(left.size.width, (height - title.size.height) / 2),
+      );
+    }
+    size = constraints.constrainDimensions(maxWidth, height);
+    setOffset(left, Offset(0, (height - left.size.height) / 2));
+    setOffset(
+      right,
+      Offset(
+        math.max(maxWidth, totalWidth) - right.size.width,
+        (height - right.size.height) / 2,
+      ),
+    );
+
+    if (totalWidth > maxWidth) {
       final scale = maxWidth / totalWidth;
       _transform = Matrix4.identity()
         ..translateByDouble(0.0, height * (1 - scale) / 2, 0.0, 1.0)
         ..scaleByDouble(scale, scale, scale, 1.0);
-      rightParentData.offset = Offset(
-        leftWidth,
-        (height - rightSize.height) / 2,
-      );
     }
   }
 
   void defaultPaint(PaintingContext context, Offset offset) {
     for (final child in children) {
-      if (child == center) continue;
       context.paintChild(child, getOffset(child) + offset);
     }
   }
@@ -182,9 +128,6 @@ class RenderPlayerBar extends RenderBox
       defaultPaint(context, offset);
       layer = null;
     }
-    if (center case final readout?) {
-      context.paintChild(readout, getOffset(readout) + offset);
-    }
   }
 
   @override
@@ -201,12 +144,9 @@ class RenderPlayerBar extends RenderBox
   @override
   void applyPaintTransform(RenderBox child, Matrix4 transform) {
     final Offset offset = getOffset(child);
-    if (_transform != null && child != center) {
-      transform
-        ..translateByDouble(offset.dx * _transform!.storage[0], offset.dy, 0, 1)
-        ..multiply(_transform!);
-    } else {
-      transform.translateByDouble(offset.dx, offset.dy, 0, 1);
+    if (_transform != null) {
+      transform.multiply(_transform!);
     }
+    transform.translateByDouble(offset.dx, offset.dy, 0, 1);
   }
 }
