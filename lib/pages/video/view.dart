@@ -1348,6 +1348,13 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
               headerControl: HeaderControl(
                 key: videoDetailController.headerCtrKey,
                 isPortrait: isPortrait,
+                // 合上和展开横屏时隐藏侧栏，展开竖屏时隐藏顶栏。
+                // “移除安全边距”也会隐藏时间，但会跳过 _fillTop。
+                hidesSystemClock:
+                    IOSFoldableHelper.isIPhone &&
+                    (videoDetailController.removeSafeArea ||
+                        _fillTop ||
+                        IOSNativeTabBar.verticalBarHidden.value),
                 controller: videoDetailController.plPlayerController,
                 videoDetailCtr: videoDetailController,
                 heroTag: heroTag,

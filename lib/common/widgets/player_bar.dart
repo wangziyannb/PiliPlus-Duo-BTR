@@ -22,7 +22,7 @@ import 'package:flutter/rendering.dart'
     show BoxHitTestResult, TransformLayer, BoxParentData;
 import 'package:flutter/widgets.dart';
 
-enum PlayerBarType { left, right, title }
+enum PlayerBarType { left, right, title, center }
 
 class PlayerBar
     extends SlottedMultiChildRenderObjectWidget<PlayerBarType, RenderBox> {
@@ -31,11 +31,15 @@ class PlayerBar
     required this.left,
     required this.right,
     this.title,
-  });
+    this.center,
+  }) : assert(title == null || center == null);
 
   final Widget left;
   final Widget right;
   final Widget? title;
+
+  /// A compact readout. Keep the buttons in place when it needs a second row.
+  final Widget? center;
 
   @override
   RenderPlayerBar createRenderObject(BuildContext context) {
@@ -47,6 +51,7 @@ class PlayerBar
     .left => left,
     .right => right,
     .title => title,
+    .center => center,
   };
 
   @override
@@ -60,6 +65,7 @@ class RenderPlayerBar extends RenderBox
   RenderBox get left => childForSlot(.left)!;
   RenderBox get right => childForSlot(.right)!;
   RenderBox? get title => childForSlot(.title);
+  RenderBox? get center => childForSlot(.center);
 
   @override
   Iterable<PlayerBarType> get slots => PlayerBarType.values;
@@ -103,7 +109,8 @@ class RenderPlayerBar extends RenderBox
       return;
     }
 
-    final c = constraints.copyWith(maxWidth: .infinity);
+    // A tight parent width applies to the bar, not to each button group.
+    final c = constraints.copyWith(minWidth: 0, maxWidth: .infinity);
     final left = this.left..layout(c, parentUsesSize: true);
     final right = this.right..layout(c, parentUsesSize: true);
 
@@ -116,8 +123,25 @@ class RenderPlayerBar extends RenderBox
     final leftWidth = leftSize.width;
     final rightWidth = rightSize.width;
     final totalWidth = leftWidth + rightWidth;
-    final height = math.max(leftSize.height, rightSize.height);
-    size = constraints.constrainDimensions(maxWidth, height);
+    var height = math.max(leftSize.height, rightSize.height);
+    var extraHeight = 0.0;
+    if (center case final readout?) {
+      readout.layout(constraints.loosen(), parentUsesSize: true);
+      final width = readout.size.width;
+      final readoutHeight = readout.size.height;
+      final middle = (maxWidth - width) / 2;
+      final lastStart = maxWidth - rightWidth - width;
+      if (leftWidth <= lastStart) {
+        final x = middle.clamp(leftWidth, lastStart);
+        height = math.max(height, readoutHeight);
+        setOffset(readout, Offset(x, (height - readoutHeight) / 2));
+      } else {
+        // Keep the readout legible even if the buttons themselves must scale.
+        setOffset(readout, Offset(middle, height));
+        extraHeight = readoutHeight;
+      }
+    }
+    size = constraints.constrainDimensions(maxWidth, height + extraHeight);
 
     leftParentData.offset = Offset(0.0, (height - leftSize.height) / 2);
     if (totalWidth <= maxWidth) {
@@ -139,6 +163,7 @@ class RenderPlayerBar extends RenderBox
 
   void defaultPaint(PaintingContext context, Offset offset) {
     for (final child in children) {
+      if (child == center) continue;
       context.paintChild(child, getOffset(child) + offset);
     }
   }
@@ -157,6 +182,9 @@ class RenderPlayerBar extends RenderBox
       defaultPaint(context, offset);
       layer = null;
     }
+    if (center case final readout?) {
+      context.paintChild(readout, getOffset(readout) + offset);
+    }
   }
 
   @override
@@ -173,7 +201,7 @@ class RenderPlayerBar extends RenderBox
   @override
   void applyPaintTransform(RenderBox child, Matrix4 transform) {
     final Offset offset = getOffset(child);
-    if (_transform != null) {
+    if (_transform != null && child != center) {
       transform
         ..translateByDouble(offset.dx * _transform!.storage[0], offset.dy, 0, 1)
         ..multiply(_transform!);

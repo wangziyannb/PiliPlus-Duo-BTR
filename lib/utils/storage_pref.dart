@@ -33,6 +33,7 @@ import 'package:PiliPlus/plugin/pl_player/models/audio_output_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/bottom_progress_behavior.dart';
 import 'package:PiliPlus/plugin/pl_player/models/fullscreen_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
+import 'package:PiliPlus/plugin/pl_player/models/inline_clock_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/tone_mapping_type.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
@@ -1136,6 +1137,13 @@ abstract final class Pref {
   static String? get imageSavePath => _setting.get(SettingBoxKey.imageSavePath);
 
   static String? get liveCdnUrl => _setting.get(SettingBoxKey.liveCdnUrl);
+
+  static InlineClockMode get inlineClockMode =>
+      switch (_setting.get(SettingBoxKey.inlineClockMode)) {
+        'off' => .off,
+        'timeAndBattery' => .timeAndBattery,
+        _ => .time,
+      };
 
   static bool get showBatteryLevel => _setting.get(
     SettingBoxKey.showBatteryLevel,

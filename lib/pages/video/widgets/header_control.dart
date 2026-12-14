@@ -36,6 +36,7 @@ import 'package:PiliPlus/pages/video/widgets/header_mixin.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/system_player.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
+import 'package:PiliPlus/plugin/pl_player/models/inline_clock_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/services/shutdown_timer_service.dart'
     show shutdownTimerService, ShutdownPanel;
@@ -85,28 +86,29 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
   bool get horizontalScreen;
 
   Timer? _clock;
-  RxString now = ''.obs;
+  final _now = DateTime.now().obs;
 
   static final _format = DateFormat('HH:mm');
+  static final _format12 = DateFormat('h:mm a', 'en_US');
 
   @override
   void dispose() {
     stopClock();
+    EasyThrottle.cancel('getBatteryLevel$hashCode');
     super.dispose();
   }
 
   void startClock() {
     if (!_showCurrTime) return;
-    if (_clock == null) {
-      now.value = _format.format(DateTime.now());
-      _clock ??= Timer.periodic(const Duration(seconds: 1), (Timer t) {
-        if (!mounted) {
-          stopClock();
-          return;
-        }
-        now.value = _format.format(DateTime.now());
-      });
-    }
+    _clock?.cancel();
+    final now = DateTime.now();
+    _now.value = now;
+    final elapsed = Duration(
+      seconds: now.second,
+      milliseconds: now.millisecond,
+      microseconds: now.microsecond,
+    );
+    _clock = Timer(const Duration(minutes: 1) - elapsed, startClock);
   }
 
   void stopClock() {
@@ -115,16 +117,30 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
   }
 
   bool _showCurrTime = false;
-  void showCurrTimeIfNeeded(bool isFullScreen) {
-    _showCurrTime = !isPortrait && (isFullScreen || !horizontalScreen);
-    if (!_showCurrTime) {
+  InlineClockMode? _inlineMode;
+
+  void showCurrTimeIfNeeded(bool isFullScreen, {InlineClockMode? inlineMode}) {
+    final previous = _inlineMode;
+    _inlineMode = isFullScreen ? null : inlineMode;
+    _showCurrTime = _inlineMode == null
+        ? !isPortrait && (isFullScreen || !horizontalScreen)
+        : _inlineMode != .off;
+    if (!_showCurrTime ||
+        !plPlayerController.showControls.rawValue ||
+        plPlayerController.controlsLock.rawValue) {
       stopClock();
+    } else if (_clock == null || previous != _inlineMode) {
+      // 开合、旋转或退出全屏时，控制栏可能已经可见，没有新的点击事件。
+      startClock();
+      getBatteryLevelIfNeeded();
     }
   }
 
   late final _battery = Battery();
   late final RxnInt _batteryLevel = RxnInt();
-  late final _showBatteryLevel = Pref.showBatteryLevel;
+  bool get _showBatteryLevel => _inlineMode == null
+      ? Pref.showBatteryLevel
+      : _inlineMode == .timeAndBattery;
   void getBatteryLevelIfNeeded() {
     if (!_showCurrTime || !_showBatteryLevel) return;
     EasyThrottle.throttle(
@@ -132,7 +148,10 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
       const Duration(seconds: 30),
       () async {
         try {
-          _batteryLevel.value = await _battery.batteryLevel;
+          final level = await _battery.batteryLevel;
+          if (mounted && level >= 0 && level <= 100) {
+            _batteryLevel.value = level;
+          }
         } catch (_) {}
       },
     );
@@ -140,25 +159,39 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
 
   List<Widget>? get timeBatteryWidgets {
     if (_showCurrTime) {
+      final format =
+          _inlineMode != null && !MediaQuery.alwaysUse24HourFormatOf(context)
+          ? _format12
+          : _format;
       return [
-        if (_showBatteryLevel) ...[
+        if (_showBatteryLevel)
           Obx(() {
             final batteryLevel = _batteryLevel.value;
             if (batteryLevel == null) {
               return const SizedBox.shrink();
             }
-            return Text(
-              '$batteryLevel%',
-              style: const TextStyle(color: Colors.white, fontSize: 13),
+            return Padding(
+              padding: const EdgeInsets.only(right: 10),
+              child: Text(
+                '$batteryLevel%',
+                style: const TextStyle(color: Colors.white, fontSize: 13),
+              ),
             );
           }),
-          const SizedBox(width: 10),
-        ],
         Obx(
-          () => Text(
-            now.value,
-            style: const TextStyle(color: Colors.white, fontSize: 13),
-          ),
+          () {
+            final time = format.format(_now.value);
+            return Text(
+              time,
+              semanticsLabel: '当前时间 $time',
+              maxLines: 1,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            );
+          },
         ),
       ];
     }
@@ -169,6 +202,7 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
 class HeaderControl extends StatefulWidget {
   const HeaderControl({
     required this.isPortrait,
+    required this.hidesSystemClock,
     required this.controller,
     required this.videoDetailCtr,
     required this.heroTag,
@@ -176,6 +210,7 @@ class HeaderControl extends StatefulWidget {
   });
 
   final bool isPortrait;
+  final bool hidesSystemClock;
   final PlPlayerController controller;
   final VideoDetailController videoDetailCtr;
   final String heroTag;
@@ -1725,7 +1760,10 @@ class HeaderControlState extends State<HeaderControl>
     final isFSOrPip = isFullScreen || plPlayerController.isDesktopPip;
     final showFSActionItem =
         !isFileSource && plPlayerController.showFSActionItem && isFSOrPip;
-    showCurrTimeIfNeeded(isFullScreen);
+    final inlineMode = !isFSOrPip && widget.hidesSystemClock
+        ? Pref.inlineClockMode
+        : null;
+    showCurrTimeIfNeeded(isFullScreen, inlineMode: inlineMode);
 
     Widget? title;
     if (introController.videoDetail.value.title != null &&
@@ -1776,12 +1814,27 @@ class HeaderControlState extends State<HeaderControl>
       }
     }
 
+    final status = timeBatteryWidgets;
+    final centerClock = inlineMode != null && title == null && status != null;
     return Padding(
-      padding: const .symmetric(vertical: 12),
+      padding: centerClock
+          ? const EdgeInsets.only(top: 12, bottom: 6)
+          : const EdgeInsets.symmetric(vertical: 12),
       child: Column(
         mainAxisSize: .min,
         children: [
           PlayerBar(
+            center: centerClock
+                ? IgnorePointer(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 5),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(mainAxisSize: .min, children: status),
+                      ),
+                    ),
+                  )
+                : null,
             left: Row(
               mainAxisSize: .min,
               children: [
@@ -1821,8 +1874,7 @@ class HeaderControlState extends State<HeaderControl>
             right: Row(
               mainAxisSize: .min,
               children: [
-                // show current datetime
-                ...?timeBatteryWidgets,
+                if (!centerClock) ...?status,
                 if (PlatformUtils.isDesktop && !plPlayerController.isDesktopPip)
                   Obx(() {
                     final isAlwaysOnTop =

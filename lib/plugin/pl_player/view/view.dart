@@ -197,21 +197,22 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   }
 
   StreamSubscription? _controlsListener;
+  TimeBatteryMixin? get _headerState =>
+      (widget.headerControl.key as GlobalKey<TimeBatteryMixin>).currentState;
+
   void _onControlChanged(bool val) {
     final visible = val && !plPlayerController.controlsLock.value;
 
-    if ((widget.headerControl.key as GlobalKey<TimeBatteryMixin>).currentState
-        case final state?) {
-      if (state.mounted) {
-        state.getBatteryLevelIfNeeded();
-        state.provider
-          ?..startIfNeeded()
-          ..muted = !visible;
-        if (visible) {
-          state.startClock();
-        } else {
-          state.stopClock();
-        }
+    if (_headerState case final state? when state.mounted) {
+      state.provider
+        ?..startIfNeeded()
+        ..muted = !visible;
+      if (visible) {
+        state
+          ..startClock()
+          ..getBatteryLevelIfNeeded();
+      } else {
+        state.stopClock();
       }
     }
 
@@ -336,6 +337,15 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == .paused || state == .detached) {
+      _headerState?.stopClock();
+    } else if (state == .resumed &&
+        plPlayerController.showControls.value &&
+        !plPlayerController.controlsLock.value) {
+      _headerState
+        ?..startClock()
+        ..getBatteryLevelIfNeeded();
+    }
     // Keep playing in the PiP window.
     if (Platform.isIOS && IOSPipHelper.isActive) return;
     if (!plPlayerController.continuePlayInBackground.value) {
