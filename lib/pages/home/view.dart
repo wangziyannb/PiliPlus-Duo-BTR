@@ -8,6 +8,8 @@ import 'package:PiliPlus/pages/main/controller.dart';
 import 'package:PiliPlus/pages/mine/controller.dart';
 import 'package:PiliPlus/utils/extension/get_ext.dart';
 import 'package:PiliPlus/utils/feed_back.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
+import 'package:flutter/foundation.dart' show clampDouble;
 import 'package:get/get.dart';
 import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
 import 'package:material_ui/material_ui.dart';
@@ -76,8 +78,19 @@ class _HomePageState extends CommonPageState<HomePage>
     }
     return Column(
       children: [
-        if (!_mainController.useSideBar && MediaQuery.isPortraitOf(context))
-          customAppBar(),
+        if (_mainController.useBottomNav)
+          // iPhone Duo：头像、搜索和私信都在竖状态栏顶部，首页顶部这一行不再显示
+          ValueListenableBuilder(
+            valueListenable: IOSNativeTabBar.toolsShown,
+            builder: (context, toolsShown, child) =>
+                toolsShown ? const SizedBox.shrink() : child!,
+            // 开合、旋转时首页自己不一定重建，跟着主页面给的位置切换
+            child: ValueListenableBuilder(
+              valueListenable: _mainController.homeTopBar,
+              builder: (context, region, _) =>
+                  region != null ? statusBarAppBar(region) : customAppBar(),
+            ),
+          ),
         tabBar,
         Expanded(
           child: onBuild(
@@ -142,11 +155,74 @@ class _HomePageState extends CommonPageState<HomePage>
     );
   }
 
-  Widget searchBar() {
+  /// iPhone Duo 展开竖屏：状态栏只占右上角，左边空着。头像、搜索和消息放进
+  /// 状态栏这一行，位置和右边让开的距离都用系统给的 [region]；上滑时这一行
+  /// 连同状态栏一起收起，标签栏移到最上面，和 B 站官方客户端一样
+  Widget statusBarAppBar(TopBarRegion region) {
+    final height = region.height;
+    final child = SizedBox(
+      height: height,
+      child: Padding(
+        padding: region.padding,
+        child: Align(
+          alignment: .topCenter,
+          child: SizedBox(
+            height: region.extent,
+            child: Row(
+              children: [
+                userAvatar(
+                  colorScheme: _colorScheme,
+                  mainController: _mainController,
+                ),
+                const SizedBox(width: 10),
+                searchBar(height: region.extent),
+                msgBadge(_mainController),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (_homeController.hideTopBar) {
+      if (_mainController.barOffset case final barOffset?) {
+        return Obx(() {
+          final offset = clampDouble(barOffset.value, 0.0, height);
+          return CustomHeightWidget(
+            offset: Offset(0, -offset),
+            height: height - offset,
+            child: child,
+          );
+        });
+      }
+      if (_homeController.showTopBar case final showTopBar?) {
+        return Obx(() {
+          final show = showTopBar.value;
+          return AnimatedOpacity(
+            opacity: show ? 1 : 0,
+            duration: const Duration(milliseconds: 300),
+            child: AnimatedContainer(
+              curve: Curves.easeInOutCubicEmphasized,
+              duration: const Duration(milliseconds: 500),
+              height: show ? height : 0,
+              child: OverflowBox(
+                alignment: .bottomCenter,
+                minHeight: height,
+                maxHeight: height,
+                child: child,
+              ),
+            ),
+          );
+        });
+      }
+    }
+    return child;
+  }
+
+  Widget searchBar({double height = 44}) {
     const borderRadius = BorderRadius.all(Radius.circular(25));
     return Expanded(
       child: SizedBox(
-        height: 44,
+        height: height,
         child: Material(
           borderRadius: borderRadius,
           color: _colorScheme.onSecondaryContainer.withValues(alpha: 0.05),

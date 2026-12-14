@@ -113,6 +113,10 @@ class RipperRangeProxy {
   final _waiters = <_Waiter>[];
   int _sequence = 0;
   int _active = 0;
+  int _peakActiveRequests = 0;
+  int _completedRanges = 0;
+  int get peakActiveRequests => _peakActiveRequests;
+  int get completedRanges => _completedRanges;
   int _normalActive = 0;
   int get _normalLimit => concurrency == 1
       ? 1
@@ -316,6 +320,7 @@ class RipperRangeProxy {
       if (index < 0) break;
       final waiter = _waiters.removeAt(index);
       _active++;
+      _peakActiveRequests = max(_peakActiveRequests, _active);
       onActiveRequestsChanged?.call(_active);
       if (!waiter.rescue) _normalActive++;
       waiter.ready.complete();
@@ -379,9 +384,7 @@ class RipperRangeProxy {
         ..set(HttpHeaders.acceptEncodingHeader, 'identity')
         ..set(HttpHeaders.userAgentHeader, userAgent)
         ..set(HttpHeaders.refererHeader, referer);
-      final response = await request.close().timeout(
-        firstByte - clock.elapsed,
-      );
+      final response = await request.close().timeout(firstByte - clock.elapsed);
       final headMs = clock.elapsedMicroseconds / 1000;
       _headMs = _headMs == 0 ? headMs : _headMs * .7 + headMs * .3;
       status = response.statusCode;
@@ -424,6 +427,7 @@ class RipperRangeProxy {
       completed = true;
       track.refusedBy.clear();
       _measure(received, clock.elapsed);
+      _completedRanges++;
       track.resolver.success(url, bytes.length, clock.elapsed);
       final result = BytesBuilder(copy: false);
       if (receiving?.base case final base?) result.add(base);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:PiliPlus/common/style.dart';
@@ -5,18 +6,25 @@ import 'package:PiliPlus/common/widgets/floating_navigation_bar.dart';
 import 'package:PiliPlus/common/widgets/flutter/pop_scope.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/common/widgets/main_layout.dart';
+import 'package:PiliPlus/common/widgets/rail_page_view.dart';
 import 'package:PiliPlus/common/widgets/route_aware_mixin.dart';
 import 'package:PiliPlus/models/common/nav_bar_config.dart';
 import 'package:PiliPlus/pages/home/view.dart';
+import 'package:PiliPlus/pages/login/controller.dart';
 import 'package:PiliPlus/pages/main/controller.dart';
 import 'package:PiliPlus/utils/android/bindings.g.dart';
+import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/app_scheme.dart';
 import 'package:PiliPlus/utils/desktop/tray_controller.dart';
 import 'package:PiliPlus/utils/desktop/window_controller.dart';
 import 'package:PiliPlus/utils/extension/theme_ext.dart';
+import 'package:PiliPlus/utils/ios/foldable_helper.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
+import 'package:PiliPlus/utils/ios/native_tab_tools.dart';
 import 'package:PiliPlus/utils/mobile_observer.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
@@ -34,6 +42,8 @@ class _MainAppState extends PopScopeState<MainApp>
   final _mainController = Get.put(MainController());
   late EdgeInsets _padding;
   late ColorScheme _colorScheme;
+  // 切换状态栏导航与其他布局时保留页面状态
+  final _bodyKey = GlobalKey();
   Brightness? _brightness;
 
   @override
@@ -53,6 +63,128 @@ class _MainAppState extends PopScopeState<MainApp>
     if (!Platform.isMacOS) {
       PiliScheme.init();
     }
+    if (Platform.isIOS) {
+      _attachNativeTabBar();
+      IOSNativeTabBar.topBarRegion.addListener(_onTopBarRegion);
+      if (IOSFoldableHelper.isIPhone && _mainController.hasHome) {
+        final showTopBar = _mainController.homeController.showTopBar;
+        _homeTopWorkers.addAll([
+          ever(_mainController.selectedIndex, (_) => _syncHomeStatusBar()),
+          if (_mainController.barOffset case final barOffset?)
+            ever(barOffset, (_) => _syncHomeStatusBar()),
+          if (showTopBar != null) ever(showTopBar, (_) => _syncHomeStatusBar()),
+        ]);
+      }
+    }
+  }
+
+  final List<Worker> _homeTopWorkers = [];
+
+  /// 主页面是否在最上层（没有打开二级页面）
+  bool _isCurrent = true;
+
+  /// iPhone Duo 展开竖屏：首页顶栏收起时连同顶部的状态栏一起隐藏，
+  /// 和 B 站官方客户端一样；打开其他页面或切到其他标签时恢复
+  void _syncHomeStatusBar({bool force = false}) {
+    final main = _mainController;
+    var hide = false;
+    if (main.homeTopInStatusBar &&
+        _isCurrent &&
+        main.hasHome &&
+        main.homeController.hideTopBar &&
+        main.navigationBars[main.selectedIndex.value] == .home) {
+      if (main.barOffset case final barOffset?) {
+        hide = barOffset.value > main.topBarExtent / 2;
+      } else if (main.homeController.showTopBar case final showTopBar?) {
+        hide = !showTopBar.value;
+      }
+    }
+    IOSNativeTabBar.setMainHidesStatusBar(hide, force: force);
+  }
+
+  final List<Worker> _nativeTabBarWorkers = [];
+  StreamSubscription<void>? _accountsListener;
+
+  Future<void> _attachNativeTabBar() async {
+    final tabs = _mainController.navigationBars;
+    final attached = await IOSNativeTabBar.attach(
+      tabs: tabs,
+      selected: _mainController.selectedIndex.value,
+      onSelect: _mainController.setIndex,
+    );
+    if (!attached || !mounted) return;
+    _nativeTabBarWorkers.addAll([
+      ever(_mainController.selectedIndex, IOSNativeTabBar.setSelected),
+      ever(_mainController.dynCount, (int count) {
+        final index = tabs.indexOf(.dynamics);
+        if (index == -1) return;
+        IOSNativeTabBar.setBadge(
+          index,
+          count > 0 && _mainController.dynamicBadgeMode != .hidden
+              ? (_mainController.dynamicBadgeMode == .number ? '$count' : '')
+              : null,
+        );
+      }),
+      ever(_mainController.accountService.isLogin, (_) => _updateTools()),
+      ever(_mainController.msgUnReadCount, (_) => _updateTools()),
+      ever(_mainController.accountService.face, (_) => _updateTools()),
+    ]);
+    // 选了匿名时 isLogin 为 false，但本机仍存有账号；账号增删也要更新头像
+    _accountsListener = Accounts.account.watch().listen((_) => _updateTools());
+    IOSNativeTabBar.onToolAction = _onTool;
+    _updateTools();
+    setState(() {
+      _mainController.useNativeTabBar = true;
+      _updateNavMode();
+    });
+  }
+
+  List<NativeTabTool>? _sentTools;
+
+  /// iPhone Duo 的一级页面在竖状态栏顶部显示搜索、消息和头像。首页顶部的
+  /// 搜索栏和消息按钮照常保留，头像移到竖状态栏后从首页顶部去掉
+  void _updateTools() {
+    final tools = nativeTabTools(
+      loggedIn: _mainController.accountService.isLogin.value,
+      hasAccount: Accounts.account.isNotEmpty,
+      unread: _mainController.msgUnReadCount.value,
+      badgeMode: _mainController.msgBadgeMode,
+      face: _mainController.accountService.face.value,
+    );
+    if (listEquals(tools, _sentTools)) return;
+    _sentTools = tools;
+    IOSNativeTabBar.setTools(tools);
+  }
+
+  Future<void> _onTool(String id) async {
+    // 这些按钮只在一级页面显示，这里再确认一次，避免点击晚到时叠开页面
+    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    switch (id) {
+      case 'search':
+        Get.toNamed(
+          '/search',
+          parameters:
+              _mainController.hasHome &&
+                  _mainController.homeController.enableSearchWord
+              ? {'hintText': _mainController.homeController.defaultSearch.value}
+              : null,
+        );
+      case 'notifications':
+        if (!_mainController.accountService.isLogin.value) return;
+        _mainController
+          ..clearUnreadMsg()
+          ..lastCheckUnreadAt = DateTime.now().millisecondsSinceEpoch;
+        Get.toNamed('/whisper');
+      case 'mine':
+        // 本机存有账号时（包括选了匿名）弹出账号切换，以便切回原账号；
+        // 一个账号都没有时去「我的」页面登录
+        if (_mainController.accountService.isLogin.value ||
+            Accounts.account.isNotEmpty) {
+          await LoginPageController.switchAccountDialog(context);
+        } else {
+          _mainController.toMinePage();
+        }
+    }
   }
 
   @override
@@ -71,13 +203,71 @@ class _MainAppState extends PopScopeState<MainApp>
         );
       }
     }
-    if (!_mainController.useSideBar) {
+    _updateNavMode();
+  }
+
+  void _updateNavMode() {
+    // iPhone Duo 的系统状态栏位于右侧竖条（安全区约 84pt），导航放入其中；
+    // 普通 iPhone 横屏时灵动岛一侧的安全区约 60pt，不会触发
+    _mainController.useStatusBarNav =
+        !_mainController.useNativeTabBar &&
+        !_mainController.useSideBar &&
+        IOSFoldableHelper.isIPhone &&
+        _mainController.navigationBars.length > 1 &&
+        _padding.right >= 72;
+    // 系统标签栏接管导航时，页面按手机布局显示顶部搜索栏
+    if (_mainController.useNativeTabBar || _mainController.useStatusBarNav) {
+      _mainController.useBottomNav = true;
+    } else if (!_mainController.useSideBar) {
       _mainController.useBottomNav = MediaQuery.isPortraitOf(context);
+    }
+    _updateHomeTop();
+  }
+
+  /// iPhone Duo 展开竖屏时状态栏只占顶部右上角，首页的头像、搜索和消息放进
+  /// 这一行（见 [HomePage]），位置用系统给的 [IOSNativeTabBar.topBarRegion]。
+  /// 普通 iPhone 的最短边不到 600，不会触发
+  void _updateHomeTop() {
+    final size = MediaQuery.sizeOf(context);
+    final region = IOSNativeTabBar.topBarRegion.value;
+    final homeTop =
+        region != null &&
+        region.height >= region.padding.top + region.extent &&
+        IOSFoldableHelper.isIPhone &&
+        _mainController.useBottomNav &&
+        !_mainController.useStatusBarNav &&
+        size.height > size.width &&
+        size.shortestSide >= 600;
+    final next = homeTop ? region : null;
+    final changed = homeTop != _mainController.homeTopInStatusBar;
+    // 首页监听它，开合、旋转时即使首页自己没有重建也会切换顶栏
+    _mainController
+      ..homeTopBar.value = next
+      ..topBarExtent = next?.height ?? Style.topBarHeight;
+    if (changed) {
+      // 换了布局，顶栏和底栏重新显示。不能在构建过程中改
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _mainController
+          ..barOffset?.value = 0.0
+          ..showBottomBar?.value = true
+          ..setSearchBar();
+        _syncHomeStatusBar(force: true);
+      });
     }
   }
 
+  /// 系统给的顶栏位置晚于布局到达（要等原生层布局完成）
+  void _onTopBarRegion() {
+    if (mounted) setState(_updateNavMode);
+  }
+
+  // 系统标签栏的隐藏和恢复由 IOSNativeTabBar.navigationObserver 负责：这里只能
+  // 收到 GetX 页面的通知，图片查看器等其他页面盖在主页上时收不到
   @override
   void didPopNext() {
+    _isCurrent = true;
+    _syncHomeStatusBar(force: true);
     addObserverMobile(this);
     _mainController
       ..checkUnreadDynamic()
@@ -88,6 +278,8 @@ class _MainAppState extends PopScopeState<MainApp>
 
   @override
   void didPushNext() {
+    _isCurrent = false;
+    _syncHomeStatusBar(force: true);
     removeObserverMobile(this);
     super.didPushNext();
   }
@@ -112,6 +304,17 @@ class _MainAppState extends PopScopeState<MainApp>
       TrayController.instance.dispose();
     }
     removeObserverMobile(this);
+    for (final worker in _nativeTabBarWorkers) {
+      worker.dispose();
+    }
+    for (final worker in _homeTopWorkers) {
+      worker.dispose();
+    }
+    IOSNativeTabBar.topBarRegion.removeListener(_onTopBarRegion);
+    _accountsListener?.cancel();
+    if (IOSNativeTabBar.onToolAction == _onTool) {
+      IOSNativeTabBar.onToolAction = null;
+    }
     PiliScheme.listener?.cancel();
     GStorage.close();
     super.dispose();
@@ -212,7 +415,7 @@ class _MainAppState extends PopScopeState<MainApp>
             () => FractionalTranslation(
               translation: Offset(
                 0.0,
-                barOffset.value / Style.topBarHeight,
+                barOffset.value / _mainController.topBarExtent,
               ),
               child: bottomNav,
             ),
@@ -232,6 +435,34 @@ class _MainAppState extends PopScopeState<MainApp>
     }
 
     return bottomNav;
+  }
+
+  Widget _statusBarNav() {
+    return MediaQuery.removePadding(
+      context: context,
+      removeLeft: true,
+      removeTop: true,
+      removeRight: true,
+      child: Obx(
+        () => NavigationRail(
+          minWidth: _padding.right,
+          groupAlignment: 0.0,
+          labelType: _mainController.hideSideBarLabel ? .none : .all,
+          backgroundColor: Colors.transparent,
+          onDestinationSelected: _mainController.setIndex,
+          selectedIndex: _mainController.selectedIndex.value,
+          destinations: _mainController.navigationBars
+              .map(
+                (e) => NavigationRailDestination(
+                  label: Text(e.label),
+                  icon: _buildIcon(type: e),
+                  selectedIcon: _buildIcon(type: e, selected: true),
+                ),
+              )
+              .toList(),
+        ),
+      ),
+    );
   }
 
   Widget _sideBar() {
@@ -316,27 +547,77 @@ class _MainAppState extends PopScopeState<MainApp>
 
   @override
   Widget build(BuildContext context) {
-    Widget child;
-    if (_mainController.mainTabBarView) {
-      child = TabBarView(
-        controller: _mainController.controller,
-        physics: const NeverScrollableScrollPhysics(),
-        scrollDirection: _mainController.useBottomNav ? .horizontal : .vertical,
-        children: _mainController.navigationBars.map((i) => i.page).toList(),
-      );
-    } else {
-      child = PageView(
-        controller: _mainController.controller,
-        physics: const NeverScrollableScrollPhysics(),
-        children: _mainController.navigationBars.map((i) => i.page).toList(),
-      );
-    }
+    final Axis axis =
+        _mainController.mainTabBarView && !_mainController.useBottomNav
+        ? .vertical
+        : .horizontal;
+    // 延伸到竖状态栏下面（iPhone Duo），否则这一层会按让出竖状态栏后的宽度
+    // 裁切，页面里左右滑动的内容画不到竖状态栏下面，见 [RailPageViewport]
+    // 顶部安全区由每个页面自己让开：iPhone Duo 展开竖屏时首页、动态、我的
+    // 把顶部那一行画进状态栏那一行（见 [_updateHomeTop]、
+    // [MainController.homeTopBar]）。各种布局下结构都一样，旋转或展开时页面
+    // 状态不会丢
+    final pages = _mainController.navigationBars
+        .map(
+          (i) => RailPagePadding(
+            child: Padding(
+              padding: .only(
+                top:
+                    _mainController.homeTopInStatusBar &&
+                        (i == .home || i == .dynamics || i == .mine)
+                    ? 0.0
+                    : _padding.top,
+              ),
+              // 页面顶边以上不显示：往上收起的首页顶栏不能画进状态栏和灵动岛
+              child: ClipRect(clipper: const _ClipAbove(), child: i.page),
+            ),
+          ),
+        )
+        .toList();
+    Widget child = RailPageViewport(
+      axis: axis,
+      child: _mainController.mainTabBarView
+          ? TabBarView(
+              controller: _mainController.controller,
+              physics: const NeverScrollableScrollPhysics(),
+              scrollDirection: axis,
+              children: pages,
+            )
+          : PageView(
+              controller: _mainController.controller,
+              physics: const NeverScrollableScrollPhysics(),
+              children: pages,
+            ),
+    );
+    child = KeyedSubtree(key: _bodyKey, child: child);
 
     Widget? sideBar;
     Widget? bottomNav;
     final EdgeInsets padding;
-    if (_mainController.useBottomNav) {
-      bottomNav = _bottomNav;
+    if (_mainController.useStatusBarNav) {
+      child = Material(
+        child: Row(
+          children: [
+            Expanded(
+              child: MediaQuery.removePadding(
+                context: context,
+                removeRight: true,
+                child: Padding(
+                  padding: .only(left: _padding.left),
+                  child: child,
+                ),
+              ),
+            ),
+            _statusBarNav(),
+          ],
+        ),
+      );
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: _systemUiOverlayStyle,
+        child: child,
+      );
+    } else if (_mainController.useBottomNav) {
+      bottomNav = _mainController.useNativeTabBar ? null : _bottomNav;
       if (bottomNav != null) {
         bottomNav = MediaQuery.removePadding(
           context: context,
@@ -344,7 +625,7 @@ class _MainAppState extends PopScopeState<MainApp>
           child: bottomNav,
         );
       }
-      padding = _padding.copyWith(bottom: 0);
+      padding = _padding.copyWith(top: 0, bottom: 0);
     } else {
       sideBar = DecoratedBox(
         decoration: BoxDecoration(
@@ -356,7 +637,7 @@ class _MainAppState extends PopScopeState<MainApp>
         ),
         child: _sideBar(),
       );
-      padding = .only(top: _padding.top, right: _padding.right);
+      padding = .only(right: _padding.right);
     }
 
     child = Material(
@@ -369,20 +650,22 @@ class _MainAppState extends PopScopeState<MainApp>
 
     if (PlatformUtils.isMobile) {
       return AnnotatedRegion<SystemUiOverlayStyle>(
-        value: SystemUiOverlayStyle(
-          statusBarColor: Colors.transparent,
-          statusBarBrightness: _colorScheme.brightness,
-          statusBarIconBrightness: _colorScheme.brightness.reverse,
-          systemStatusBarContrastEnforced: false,
-          systemNavigationBarColor: Colors.transparent,
-          systemNavigationBarIconBrightness: _colorScheme.brightness.reverse,
-        ),
+        value: _systemUiOverlayStyle,
         child: child,
       );
     }
 
     return child;
   }
+
+  SystemUiOverlayStyle get _systemUiOverlayStyle => SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarBrightness: _colorScheme.brightness,
+    statusBarIconBrightness: _colorScheme.brightness.reverse,
+    systemStatusBarContrastEnforced: false,
+    systemNavigationBarColor: Colors.transparent,
+    systemNavigationBarIconBrightness: _colorScheme.brightness.reverse,
+  );
 
   Widget _buildIcon({required NavigationBarType type, bool selected = false}) {
     final icon = selected ? type.selectIcon : type.icon;
@@ -420,4 +703,19 @@ class _MainAppState extends PopScopeState<MainApp>
       ],
     );
   }
+}
+
+/// 只裁掉页面顶边以上的部分。页面在里面让开顶部安全区，原来外层的页面容器从
+/// 状态栏下面开始，会裁掉往上收起的顶栏；现在容器从屏幕顶边开始（iPhone Duo
+/// 展开竖屏时首页要画进状态栏那一行），由这里补上。左右不裁，页面里左右滑动的
+/// 内容要能延伸到竖状态栏下面
+class _ClipAbove extends CustomClipper<Rect> {
+  const _ClipAbove();
+
+  @override
+  Rect getClip(Size size) =>
+      Rect.fromLTRB(-size.width, 0, size.width * 2, size.height * 2);
+
+  @override
+  bool shouldReclip(_ClipAbove oldClipper) => false;
 }

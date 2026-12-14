@@ -44,6 +44,7 @@ import 'package:PiliPlus/utils/extension/theme_ext.dart';
 import 'package:PiliPlus/utils/feed_back.dart';
 import 'package:PiliPlus/utils/global_data.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
@@ -447,9 +448,8 @@ class ReplyItemGrpc extends StatelessWidget {
   static bool enableWordRe = Pref.enableWordRe;
   static int? replyLengthLimit = Pref.replyLengthLimit;
 
-  void _showMore(BuildContext context) => showModalBottomSheet(
+  void _showMore(BuildContext context) => IOSNativeTabBar.showSheet(
     context: context,
-    useSafeArea: true,
     isScrollControlled: true,
     constraints: BoxConstraints(
       maxWidth: min(640, MediaQuery.shortestSideOf(context)),
@@ -882,9 +882,8 @@ class ReplyItemGrpc extends StatelessWidget {
   }) {
     final (padding, borderRadius) = _subReplyDecoration(index, length);
 
-    void showMore() => showModalBottomSheet(
+    void showMore() => IOSNativeTabBar.showSheet(
       context: context,
-      useSafeArea: true,
       isScrollControlled: true,
       constraints: BoxConstraints(
         maxWidth: min(640, MediaQuery.shortestSideOf(context)),

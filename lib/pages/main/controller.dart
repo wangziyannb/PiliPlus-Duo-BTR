@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/view_safe_area.dart';
 import 'package:PiliPlus/grpc/dyn.dart';
 import 'package:PiliPlus/http/loading_state.dart';
@@ -20,6 +21,7 @@ import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/update.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:collection/collection.dart';
 import 'package:easy_debounce/easy_throttle.dart';
 import 'package:get/get.dart';
@@ -37,6 +39,20 @@ class MainController extends GetxController
   late final bool hideBottomBar;
   late final barHideType = Pref.barHideType;
   bool useBottomNav = true;
+  // iPhone Duo：导航放在右侧系统状态栏中
+  bool useStatusBarNav = false;
+  // iOS 26+ iPhone：主导航由系统液态玻璃标签栏绘制
+  bool useNativeTabBar = false;
+
+  /// iPhone Duo 展开竖屏：状态栏在顶部右侧，首页把头像、搜索和消息放进状态栏
+  /// 那一行，上滑时连同状态栏一起收起（见 [HomePage]）。值是系统给的这一行的
+  /// 位置，为 null 时首页用普通的顶栏。首页监听它，开合和旋转时跟着切换
+  final homeTopBar = ValueNotifier<TopBarRegion?>(null);
+
+  bool get homeTopInStatusBar => homeTopBar.value != null;
+
+  /// 首页顶栏能收起的高度，即 [barOffset] 的最大值
+  double topBarExtent = Style.topBarHeight;
   late dynamic controller;
   final RxInt selectedIndex = 0.obs;
 
@@ -59,7 +75,15 @@ class MainController extends GetxController
 
   final enableMYBar = Pref.enableMYBar;
   final floatingNavBar = Pref.floatingNavBar;
-  final useSideBar = Pref.useSideBar;
+
+  /// 主导航是否交给系统标签栏（iOS 26 起的 iPhone），这时 Flutter 的底栏和
+  /// 侧边栏都不会出现
+  late final bool nativeTabBarTakesOver =
+      IOSNativeTabBar.isAvailable && navigationBars.length > 1;
+
+  /// 实际是否使用侧边栏。系统标签栏接管导航时侧边栏出不来，开启「改用侧边栏」
+  /// 只会让首页的搜索栏和头像消失，因此忽略这个设置
+  late final bool useSideBar = Pref.useSideBar && !nativeTabBarTakesOver;
   final hideSideBarLabel = Pref.hideSideBarLabel;
   final mainTabBarView = Pref.mainTabBarView;
   late final optTabletNav = Pref.optTabletNav;
@@ -277,7 +301,7 @@ class MainController extends GetxController
     if (_mineIndex != -1) {
       setIndex(_mineIndex!);
     } else {
-      Get.to(
+      Get.toSafe(
         const Material(
           child: ViewSafeArea(
             top: true,
@@ -347,6 +371,7 @@ class MainController extends GetxController
   @override
   void onClose() {
     barOffset?.close();
+    homeTopBar.dispose();
     controller.dispose();
     super.onClose();
   }

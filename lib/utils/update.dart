@@ -35,55 +35,28 @@ abstract final class Update {
           extra: {'account': const NoAccount()},
         ),
       );
-      if (res.data is Map || res.data.isEmpty) {
+      final data = res.data;
+      if (data is! Map || data['tag_name'] == null) {
         if (!isAuto) {
           SmartDialog.showToast('检查更新失败，GitHub接口未返回数据，请检查网络');
         }
         return;
       }
-      final data = res.data[0];
-      final String releaseName =
-          data['name'] is String && (data['name'] as String).isNotEmpty
-          ? data['name']
-          : '${data['tag_name']}';
-      final int? latestBuildCode = int.tryParse(releaseName.split('+').last);
-      final bool legacyIsLatest = latestBuildCode == null
-          ? BuildConfig.buildTime >=
-                DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/
-                    1000
-          : BuildConfig.versionCode >= latestBuildCode;
-      final String? currentUpstreamVersion = _leadingVersion(
-        BuildConfig.versionName,
-      );
-      final String? latestUpstreamVersion = _releaseUpstreamVersion(
-        data,
-        releaseName,
-      );
-      final String? releaseCommit = data['target_commitish'] is String
-          ? data['target_commitish'] as String
-          : null;
-      final bool hasCommitInfo =
-          releaseCommit != null &&
-          releaseCommit.isNotEmpty &&
-          BuildConfig.commitHash != 'N/A';
-      final bool isLatest;
-      if (currentUpstreamVersion != null && latestUpstreamVersion != null) {
-        final bool hasOfficialUpdate =
-            currentUpstreamVersion != latestUpstreamVersion;
-        isLatest = isAuto
-            ? !hasOfficialUpdate
-            : !hasOfficialUpdate &&
-                  (!hasCommitInfo || releaseCommit == BuildConfig.commitHash);
-      } else {
-        isLatest = legacyIsLatest;
-      }
-      // 自动检查只在官方版本变化时提示，所以“跳过此版本”按官方版本号记；
-      // 解析不出官方版本号时退回按 release tag 记。手动检查不受影响。
-      final String skipKey = latestUpstreamVersion ?? '${data['tag_name']}';
-      final bool canSkip =
-          latestUpstreamVersion == null ||
-          latestUpstreamVersion != currentUpstreamVersion;
-      if (isLatest) {
+      // 同一上游版本可能有多个 Duo + BTR 包，只跳过用户选中的发布。
+      final skipKey = '${data['tag_name']}';
+      final int latest =
+          DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/ 1000;
+      // 安装包先编译、后发布，Release 的创建时间总晚于编译时间。安装包文件名带
+      // 9 位提交号（见 CLAUDE.md），附件里有本机这个提交号就是同一版
+      const hash = BuildConfig.commitHash;
+      final bool sameBuild =
+          hash.length >= 9 &&
+          ((data['assets'] as List?) ?? const []).any(
+            (e) => (e['name'] as String).contains(hash.substring(0, 9)),
+          );
+      if (!_hasInstaller(data['assets']) ||
+          sameBuild ||
+          BuildConfig.buildTime >= latest) {
         if (!isAuto) {
           SmartDialog.showToast('已是最新版本');
         }
@@ -108,14 +81,14 @@ abstract final class Update {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        releaseName,
+                        '${data['name'] ?? data['tag_name']}',
                         style: const TextStyle(fontSize: 20),
                       ),
                       const SizedBox(height: 8),
                       Text('${data['body']}'),
                       TextButton(
                         onPressed: () => PageUtils.launchURL(
-                          '${Constants.sourceCodeUrl}/commits/main',
+                          '${Constants.sourceCodeUrl}/commits/${Constants.sourceCodeBranch}',
                         ),
                         child: Text(
                           "点此查看完整更新(即commit)内容",
@@ -138,21 +111,20 @@ abstract final class Update {
                       style: TextStyle(color: colorScheme.outline),
                     ),
                   ),
-                if (canSkip)
-                  TextButton(
-                    onPressed: () {
-                      SmartDialog.dismiss();
-                      GStorage.setting.put(
-                        SettingBoxKey.skippedUpdateVersion,
-                        skipKey,
-                      );
-                      SmartDialog.showToast('已跳过 $skipKey，有更新的版本时再提醒');
-                    },
-                    child: Text(
-                      '跳过此版本',
-                      style: TextStyle(color: colorScheme.outline),
-                    ),
+                TextButton(
+                  onPressed: () {
+                    SmartDialog.dismiss();
+                    GStorage.setting.put(
+                      SettingBoxKey.skippedUpdateVersion,
+                      skipKey,
+                    );
+                    SmartDialog.showToast('已跳过 $skipKey，有更新的版本时再提醒');
+                  },
+                  child: Text(
+                    '跳过此版本',
+                    style: TextStyle(color: colorScheme.outline),
                   ),
+                ),
                 TextButton(
                   onPressed: SmartDialog.dismiss,
                   child: Text(
@@ -179,31 +151,24 @@ abstract final class Update {
     }
   }
 
-  static String? _leadingVersion(String value) =>
-      RegExp(r'^(\d+\.\d+\.\d+)').firstMatch(value.trim())?.group(1);
-
-  static String? _releaseUpstreamVersion(Map data, String releaseName) {
-    final String tag = data['tag_name'] is String
-        ? data['tag_name'] as String
-        : '';
-    final forkTagMatch = RegExp(
-      r'^v?(\d+\.\d+\.\d+)-fork\.\d+$',
-    ).firstMatch(tag);
-    if (forkTagMatch != null) return forkTagMatch.group(1);
-
-    final String body = data['body'] is String ? data['body'] as String : '';
-    final upstreamNoteMatch = RegExp(
-      r'based on upstream release\s+v?(\d+\.\d+\.\d+)',
-      caseSensitive: false,
-    ).firstMatch(body);
-    if (upstreamNoteMatch != null) return upstreamNoteMatch.group(1);
-
-    return _leadingVersion(releaseName);
+  /// 本维护版的 Release 只有 iOS 安装包（[Api.latestApp] 对所有平台都指向
+  /// 这里）。附件里没有当前系统能用的安装包时不提示更新，当作已是最新。
+  static bool _hasInstaller(Object? assets) {
+    if (assets is! List) return false;
+    return assets.any((e) {
+      final name = e is Map ? e['name'] : null;
+      if (name is! String || name.endsWith('.sha256')) return false;
+      if (Platform.isIOS) return name.contains('ios') && name.endsWith('.ipa');
+      if (Platform.isAndroid) return name.endsWith('.apk');
+      return name.contains(Platform.operatingSystem);
+    });
   }
 
   // 下载适用于当前系统的安装包
   static Future<void> onDownload(Map data, {String? ext}) async {
     SmartDialog.dismiss();
+    // iOS 的附件里还有同名的 .ipa.sha256 校验文件，只认 IPA
+    if (Platform.isIOS) ext ??= '.ipa';
     try {
       Future<void> download(String plat) async {
         if (data['assets'].isNotEmpty) {

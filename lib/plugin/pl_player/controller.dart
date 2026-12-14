@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamController, StreamSubscription, Timer;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -24,9 +24,12 @@ import 'package:PiliPlus/plugin/pl_player/models/double_tap_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/duration.dart';
 import 'package:PiliPlus/plugin/pl_player/models/fullscreen_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
+import 'package:PiliPlus/plugin/pl_player/models/mpv_plan.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
+import 'package:PiliPlus/plugin/pl_player/subtitle_cues.dart';
+import 'package:PiliPlus/plugin/pl_player/system_player.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
 import 'package:PiliPlus/services/thread_ripper/auto_concurrency.dart';
@@ -44,6 +47,8 @@ import 'package:PiliPlus/utils/extension/native_geometry_ext.dart';
 import 'package:PiliPlus/utils/extension/num_ext.dart';
 import 'package:PiliPlus/utils/feed_back.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
+import 'package:PiliPlus/utils/ios/foldable_helper.dart';
+import 'package:PiliPlus/utils/ios/hwdec_recovery.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
@@ -79,6 +84,77 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Player? _videoPlayerController;
   VideoController? _videoController;
 
+  /// iOS system player (AVPlayer) used instead of mpv for HDR / Dolby Vision
+  /// (or all on-demand) videos. mpv stays created but idle meanwhile, so code
+  /// that expects a media_kit player keeps working.
+  SystemPlayer? _systemPlayer;
+  SystemPlayer? get systemPlayer => _systemPlayer;
+  final RxBool usingSystemPlayer = false.obs;
+  List<StreamSubscription>? _systemSubscriptions;
+  SystemPlayerSource? _systemSource;
+  Volume? _lastVolume;
+  int? _lastRotate;
+
+  /// [setDataSource]'s `onInit` (e.g. loads the subtitle), run again when the
+  /// video moves from the system player to mpv.
+  VoidCallback? _onInit;
+
+  /// [setDataSource]'s `mpvPlan`, asked whenever mpv is about to open the
+  /// video (iOS: HDR and Dolby Vision, see [MpvPlan]).
+  MpvPlanner? _mpvPlanner;
+
+  // Position / buffer of whichever engine plays, for code that used to listen
+  // to mpv's streams directly (e.g. SponsorBlock).
+  final _positionStream = StreamController<Duration>.broadcast(sync: true);
+  final _bufferStream = StreamController<Duration>.broadcast(sync: true);
+  Stream<Duration> get positionStream => _positionStream.stream;
+  Stream<Duration> get bufferStream => _bufferStream.stream;
+
+  /// Subtitles while the system player plays (mpv shows its own).
+  final systemSubtitle = ValueNotifier<String>('');
+  List<SubtitleCue>? _systemCues;
+  Timer? _subtitleTimer;
+
+  void setSystemSubtitle(List<SubtitleCue>? cues) {
+    _systemCues = cues;
+    _updateSystemSubtitle();
+  }
+
+  /// Shows the cues at the current position. Position events come every
+  /// 200 ms, so a timer catches cue boundaries that fall in between.
+  void _updateSystemSubtitle() {
+    _subtitleTimer?.cancel();
+    _subtitleTimer = null;
+    final cues = _systemCues;
+    if (cues == null || cues.isEmpty || !usingSystemPlayer.value) {
+      systemSubtitle.value = '';
+      return;
+    }
+    final pos = currentPosition.inMilliseconds;
+    final lines = <String>[];
+    int? next;
+    for (final cue in cues) {
+      if (cue.start > pos) {
+        if (next == null || cue.start < next) next = cue.start;
+        break;
+      }
+      if (pos < cue.end) {
+        lines.add(cue.text);
+        if (next == null || cue.end < next) next = cue.end;
+      }
+    }
+    systemSubtitle.value = lines.join('\n');
+    if (next != null && _enginePlaying) {
+      final delay = ((next - pos) / max(_engineRate, 0.1)).ceil();
+      if (delay <= 250) {
+        _subtitleTimer = Timer(
+          Duration(milliseconds: delay + 1),
+          _updateSystemSubtitle,
+        );
+      }
+    }
+  }
+
   static PlPlayerController? _instance;
 
   PlayerStatus playerStatus = .paused;
@@ -94,8 +170,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   int get progress =>
       isSeeking.value && hoverDx == null ? seekPosition.value : position.value;
 
-  int get positionInMilliseconds =>
-      videoPlayerController?.state.position.inMilliseconds ?? 0;
+  int get positionInMilliseconds => currentPosition.inMilliseconds;
+
+  /// Playback position of whichever engine is active.
+  Duration get currentPosition => usingSystemPlayer.value
+      ? _systemPlayer!.currentPosition
+      : videoPlayerController?.state.position ?? Duration.zero;
+
+  bool get _enginePlaying => usingSystemPlayer.value
+      ? _systemPlayer!.isPlaying
+      : videoPlayerController?.state.playing ?? false;
+
+  double get _engineRate => usingSystemPlayer.value
+      ? _systemPlayer!.rate
+      : videoPlayerController?.state.rate ?? 1;
 
   final RxInt buffered = RxInt(0);
 
@@ -111,6 +199,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   int _playerCount = 0;
 
   late double lastPlaybackSpeed = 1.0;
+
+  /// The speed the user chose. The system player plays it capped (see
+  /// [_clampSpeed]); [playbackSpeed] is the speed actually used.
   final RxDouble _playbackSpeed = Pref.playSpeedDefault.obs;
   late final RxDouble _longPressSpeed = Pref.longPressSpeedDefault.obs;
 
@@ -165,8 +256,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   String get bvid => _bvid!;
 
-  /// 视频播放速度
-  double get playbackSpeed => _playbackSpeed.value;
+  /// 视频播放速度：实际生效的倍速。使用系统播放器时最高 2 倍（离线视频 3 倍），
+  /// 用户选的更高倍速换回 mpv 后恢复。
+  double get playbackSpeed => _clampSpeed(_playbackSpeed.value);
+
+  /// The speed the user chose, which the next video starts with (the system
+  /// player may cap it, see [playbackSpeed]).
+  double get chosenPlaybackSpeed => _playbackSpeed.value;
 
   // 长按倍速
   double get longPressSpeed => _longPressSpeed.value;
@@ -357,6 +453,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void enterPip({bool autoEnter = false}) {
+    if (usingSystemPlayer.value) {
+      IOSPipHelper.enterPlayer(_systemPlayer!.id, autoEnter: autoEnter);
+      return;
+    }
     if (videoPlayerController case NativePlayer(:final state)) {
       if (Platform.isIOS) {
         if (videoController?.id.value case final textureId?) {
@@ -402,7 +502,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void _updateIOSPip([Duration? position]) {
-    if (Platform.isIOS && IOSPipHelper.needsUpdate) {
+    if (Platform.isIOS &&
+        IOSPipHelper.needsUpdate &&
+        !usingSystemPlayer.value) {
       if (_videoPlayerController case final player?) {
         IOSPipHelper.update(_iosPipState(player.state, position));
       }
@@ -452,7 +554,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     seconds: fastForBackwardInSeconds,
   );
 
-  late final horizontalSeasonPanel = Pref.horizontalSeasonPanel;
+  bool get horizontalSeasonPanel => Pref.horizontalSeasonPanel;
   late final preInitPlayer = Pref.preInitPlayer;
   late final showRelatedVideo = Pref.showRelatedVideo;
   late final showVideoReply = Pref.showVideoReply;
@@ -480,6 +582,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late int cacheAudioQa = Pref.defaultAudioQa;
   bool enableHeart = true;
   late final String? hwdec = Pref.enableHA ? Pref.hardwareDecoding : null;
+  IOSHwdecRecovery? _hwdecRecovery;
+  AppLifecycleListener? _hwdecLifecycleListener;
 
   late final progressType = Pref.btmProgressBehavior;
   late final enableQuickDouble = Pref.enableQuickDouble;
@@ -696,6 +800,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool _processing = false;
   bool get processing => _processing;
 
+  /// 每次 [setDataSource] 加一。较早的调用被较新的取代后（例如快速切换视频），
+  /// 不再去改播放器状态，以免旧视频盖掉新视频。
+  int _sourceGen = 0;
+
   // offline
   bool get isFileSource => dataSource is FileSource;
 
@@ -725,11 +833,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Volume? volume,
     bool autoFullScreenFlag = false,
     int? rotate,
+    SystemPlayerSource? systemSource,
+    MpvPlanner? mpvPlan,
     // When the playurls in [dataSource] were fetched, and how to fetch new
     // ones and reopen at a position; see [_refreshPlayUrlIfStale].
     DateTime? playUrlFetchedAt,
     Future<void> Function(Duration position)? refreshPlayUrl,
   }) async {
+    final gen = ++_sourceGen;
+    _ripperGeneration++;
+    _ripperProxy?.close();
+    _ripperProxy = null;
+    bool isStale() => gen != _sourceGen;
     try {
       _processing = true;
       this.isLive = isLive;
@@ -758,26 +873,67 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _clearPreview();
       }
       cancelLongPressTimer();
-      if (_videoPlayerController != null &&
-          _videoPlayerController!.state.playing) {
+      if (_enginePlaying) {
         await pause(notify: false);
       }
 
-      if (_playerCount == 0) {
+      if (_playerCount == 0 || isStale()) {
         return;
       }
+      _lastVolume = volume;
+      _lastRotate = rotate;
+      _onInit = onInit;
+      _mpvPlanner = mpvPlan;
       // 配置Player 音轨、字幕等等
-      await _createVideoController(dataSource, seekTo, volume, rotate);
+      if (systemSource == null ||
+          !await _openSystemPlayer(systemSource, seekTo, gen)) {
+        // A newer call shares the system player: closing it here would end
+        // the newer video's load.
+        if (isStale()) return;
+        final failure = systemSource == null ? null : _systemFailureNote;
+        // A system player that tried this video may have read its stream,
+        // so it closes after the plan; an earlier video's closes now.
+        final tried = systemSource == null ? null : _systemPlayer;
+        if (tried == null) await _closeSystemPlayer();
+        // The plan may read the stream first. Meanwhile mpv must not keep
+        // the previous video, which a play command would resume under this
+        // video's ids.
+        if (_videoPlayerController case final mpv?
+            when _mpvPlanner != null && mpv.state.playlist.medias.isNotEmpty) {
+          await mpv.stop();
+          if (isStale()) return;
+        }
+        final plan = await _planMpv(tried);
+        if (isStale()) return;
+        await _closeSystemPlayer();
+        await _createVideoController(
+          dataSource,
+          seekTo,
+          volume,
+          rotate,
+          isStale: isStale,
+          plan: plan,
+          note: failure,
+          noteTime: const Duration(seconds: 5),
+        );
+      }
 
       if (_playerCount == 0) {
         _removeListeners();
+        _closeSystemPlayer();
         _videoPlayerController?.dispose();
         _videoPlayerController = null;
         _videoController = null;
         return;
       }
+      if (isStale()) return;
 
-      updateDuration(duration ?? _videoPlayerController!.state.duration);
+      updateDuration(
+        duration ??
+            (usingSystemPlayer.value
+                ? Duration.zero
+                : _videoPlayerController!.state.duration),
+      );
       position.value = buffered.value = seekTo?.inSeconds ?? 0;
 
       dataStatus.value = .loaded;
@@ -787,19 +943,29 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
 
       await _initializePlayer();
+      if (isStale()) return;
       onInit?.call();
     } catch (err, stackTrace) {
+      if (isStale()) return;
       dataStatus.value = DataStatus.error;
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
         debugPrint('plPlayer err:  $err');
       }
     } finally {
-      _processing = false;
+      if (!isStale()) _processing = false;
     }
   }
 
   RipperRangeProxy? _ripperProxy;
+
+  String get ripperPlaybackInfo {
+    final proxy = _ripperProxy;
+    if (proxy == null) return isFileSource ? '本地文件' : '直连';
+    return 'BTR · 已完成 ${proxy.completedRanges} 个 Range 请求'
+        ' · 峰值 ${proxy.peakActiveRequests} 并发';
+  }
+
   final _ripperAutoConcurrency = RipperAutoConcurrency();
   int _ripperGeneration = 0;
   // A seek or (re)open restarts playback. Its buffering is not a download
@@ -852,7 +1018,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (refresh == null) return false;
     if (_refreshingPlayUrl) return true;
     _refreshingPlayUrl = true;
-    if (pause) _videoPlayerController?.pause();
+    if (pause) {
+      if (usingSystemPlayer.value) {
+        _systemPlayer?.pause();
+      } else {
+        _videoPlayerController?.pause();
+      }
+    }
     SmartDialog.showToast(message);
     refresh(position).whenComplete(() => _refreshingPlayUrl = false).ignore();
     return true;
@@ -940,7 +1112,34 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final isAnim = _pgcType == 1 || _pgcType == 4;
   late final Rx<SuperResolutionType> superResolutionType =
       (isAnim ? Pref.superResolutionType : SuperResolutionType.disable).obs;
+
+  /// Super resolution is mpv's (shaders), and an HDR video stays on the
+  /// system player, as mpv cannot show it right.
+  bool get superResolutionUnsupported =>
+      usingSystemPlayer.value && _systemSource?.isHdr != false;
+
   Future<void> setShader([SuperResolutionType? type, NativePlayer? pp]) async {
+    // Picked while AVPlayer plays, which has no shaders: SDR looks the same
+    // on mpv, so it moves there.
+    if (type != null &&
+        type != .disable &&
+        pp == null &&
+        usingSystemPlayer.value) {
+      final mpv = _videoPlayerController;
+      if (superResolutionUnsupported || mpv == null) {
+        SmartDialog.showToast('系统播放器不支持超分辨率');
+        return;
+      }
+      // The idle mpv keeps the shaders for the file it opens next.
+      await setShader(type, mpv);
+      if (_canSwitchToMpv) {
+        await _continueWithMpv(
+          resume: playerStatus.isPlaying,
+          note: '超分辨率改用内置播放器',
+        );
+      }
+      return;
+    }
     if (type == null) {
       type = superResolutionType.value;
     } else {
@@ -1023,34 +1222,301 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return player;
   }
 
-  late final buffer = Pref.initBuffer(_playbackSpeed.value);
-  late final liveBuffer = Pref.initLiveBuffer();
+  Future<Player?>? _creatingPlayer;
 
-  // 配置播放器
-  Future<void> _createVideoController(
-    DataSource dataSource,
-    Duration? seekTo,
-    Volume? volume,
-    int? rotate,
-  ) async {
-    isBuffering.value = false;
-    _heartDuration = 0;
-    danmakuController?.clear();
+  /// Creates the mpv player on first use. Returns null if the page went away.
+  /// Concurrent callers share one creation, otherwise each would create its own
+  /// mpv player and the view could show the texture of one while another plays.
+  Future<Player?> _ensurePlayer() {
+    if (_videoPlayerController case final player?) {
+      return Future.value(player);
+    }
+    return _creatingPlayer ??= _createPlayer().whenComplete(
+      () => _creatingPlayer = null,
+    );
+  }
 
-    var player = _videoPlayerController;
-
+  Future<Player?> _createPlayer() async {
+    Player? player = _videoPlayerController;
     if (player == null) {
       player = await _initPlayer();
       if (_playerCount == 0) {
         _removeListeners();
         player.dispose();
-        player = null;
         _videoController = null;
-        return;
+        return null;
       }
       _videoPlayerController = player;
       if (isAnim && superResolutionType.value != .disable) {
         await setShader();
+      }
+    }
+    return player;
+  }
+
+  static const systemPlayerHeaders = {
+    'User-Agent': BrowserUa.pc,
+    'Referer': HttpString.baseUrl,
+  };
+
+  Future<SystemPlayer?>? _creatingSystemPlayer;
+
+  /// Creates the system player session on first use. Returns null if the page
+  /// went away. Concurrent callers share one creation, like [_ensurePlayer]:
+  /// otherwise each would create a native session, and the one that loses
+  /// would never be disposed.
+  Future<SystemPlayer?> _ensureSystemPlayer() {
+    if (_systemPlayer case final player?) {
+      return Future.value(player);
+    }
+    return _creatingSystemPlayer ??= _createSystemPlayer().whenComplete(
+      () => _creatingSystemPlayer = null,
+    );
+  }
+
+  Future<SystemPlayer?> _createSystemPlayer() async {
+    final player = await SystemPlayer.create();
+    if (_playerCount == 0) {
+      player.dispose();
+      return null;
+    }
+    _systemPlayer = player;
+    _startSystemListeners(player);
+    return player;
+  }
+
+  /// The [setDataSource] call whose source the system player last loaded.
+  /// Its error events belong to an older video until the newest call's load
+  /// has answered.
+  int? _systemLoadedGen;
+
+  /// When the system player last stopped by itself (not through [pause]).
+  /// An error right after that is what stopped it.
+  DateTime? _systemStoppedAt;
+
+  /// Why [_openSystemPlayer] could not open its source, if the user should
+  /// know. Shown when mpv takes over, together with what mpv then plays
+  /// differently ([MpvPlan.toast]).
+  String? _systemFailureNote;
+
+  /// Plays [source] with the iOS system player. Returns false (and leaves the
+  /// system player closed) if it could not be opened, so mpv takes over.
+  /// Once [setDataSource] call [gen] is superseded, it returns false without
+  /// touching the system player, which the newer call now uses.
+  Future<bool> _openSystemPlayer(
+    SystemPlayerSource source,
+    Duration? seekTo,
+    int gen,
+  ) async {
+    bool isStale() => gen != _sourceGen;
+    _systemFailureNote = null;
+    isBuffering.value = false;
+    _heartDuration = 0;
+    danmakuController?.clear();
+    // mpv stays created (other code expects a media_kit player) but stops.
+    final mpv = await _ensurePlayer();
+    if (mpv == null) return true;
+    if (isStale()) return false;
+    if (mpv.state.playlist.medias.isNotEmpty) await mpv.stop();
+    if (isStale()) return false;
+
+    final player = await _ensureSystemPlayer();
+    if (player == null) return true;
+    if (isStale()) return false;
+    _systemSource = source;
+    final error = await player.load(
+      source,
+      headers: systemPlayerHeaders,
+      start: seekTo,
+      bufferSec: Pref.bufferSec,
+    );
+    if (isStale()) return false;
+    if (error != null) {
+      if (kDebugMode) debugPrint('system player failed: $error');
+      // Cancelled, known not to play, or the page closed meanwhile: mpv
+      // takes over without a message.
+      if (error == SystemPlayer.cancelled ||
+          error == SystemPlayer.unsupported ||
+          _playerCount == 0) {
+        return false;
+      }
+      _systemFailureNote = '系统播放器无法播放，已改用内置播放器\n$error';
+      return false;
+    }
+    _systemLoadedGen = gen;
+    _systemStoppedAt = null;
+    usingSystemPlayer.value = true;
+    return true;
+  }
+
+  /// The system player's current frame, decoded for the screenshot dialog.
+  Future<ui.Image?> _systemScreenshot() async {
+    final png = await _systemPlayer?.screenshot();
+    if (png == null) return null;
+    final codec = await ui.instantiateImageCodec(png);
+    final frame = await codec.getNextFrame();
+    codec.dispose();
+    return frame.image;
+  }
+
+  Future<void> _closeSystemPlayer() async {
+    final player = _systemPlayer;
+    if (player == null) return;
+    // Its PiP window belongs to this player; mpv arms its own if needed.
+    if (Platform.isIOS) IOSPipHelper.dispose();
+    usingSystemPlayer.value = false;
+    _systemSource = null;
+    _systemSubscriptions?.forEach((e) => e.cancel());
+    _systemSubscriptions = null;
+    _systemPlayer = null;
+    await player.dispose();
+  }
+
+  /// The system player plays the newest source, so mpv can take over from it.
+  /// While a newer source loads, the system player still has the item that
+  /// source replaces.
+  bool get _canSwitchToMpv =>
+      usingSystemPlayer.value &&
+      _playerCount != 0 &&
+      _systemLoadedGen == _sourceGen &&
+      _movingToMpvGen != _sourceGen;
+
+  /// The [setDataSource] call whose video [_continueWithMpv] is moving to
+  /// mpv. The system player still plays while mpv's playback is planned, and
+  /// another error or menu pick meanwhile must not start a second move.
+  int? _movingToMpvGen;
+
+  /// Asks [setDataSource]'s `mpvPlan` how mpv plays the current video. [system]
+  /// is the system player while it still has this video (loaded, or failed
+  /// to), as it may have read the stream already.
+  Future<MpvPlan?> _planMpv(SystemPlayer? system) async {
+    final planner = _mpvPlanner;
+    if (planner == null || _playerCount == 0) return null;
+    try {
+      return await planner(system?.info);
+    } catch (e) {
+      if (kDebugMode) debugPrint('mpv plan failed: $e');
+      return null;
+    }
+  }
+
+  /// Closes the system player and continues the current video with mpv where
+  /// it is, playing if [resume]. [note] is shown once the system player is
+  /// closed. Callers check [_canSwitchToMpv] first.
+  Future<void> _continueWithMpv({
+    required bool resume,
+    required String note,
+    Duration? noteTime,
+  }) async {
+    final gen = _sourceGen;
+    // A newer source took over meanwhile: it sets up the players itself.
+    bool isStale() => gen != _sourceGen || _playerCount == 0;
+    // Planned before the system player closes, as it knows the stream.
+    _movingToMpvGen = gen;
+    final plan = await _planMpv(_systemPlayer);
+    if (_movingToMpvGen == gen) _movingToMpvGen = null;
+    if (isStale()) return;
+    final position = currentPosition;
+    await _closeSystemPlayer();
+    if (isStale()) return;
+    await _createVideoController(
+      dataSource,
+      position,
+      _lastVolume,
+      _lastRotate,
+      isStale: isStale,
+      plan: plan,
+      note: note,
+      noteTime: noteTime,
+    );
+    if (isStale()) return;
+    await _initializePlayer(autoPlay: resume);
+    if (isStale()) return;
+    // mpv may have kept the speed from an earlier video, so the danmaku may
+    // still move at the system player's speed.
+    _updateDanmakuSpeed(_engineRate);
+    // mpv had no file while the system player played, so it has no subtitle.
+    _onInit?.call();
+  }
+
+  /// The system player failed mid-playback: continue with mpv where it stopped.
+  Future<void> _fallbackToMpv(String error) async {
+    // While a newer source loads, errors come from the item it replaces; the
+    // load itself reports a failure of the new one.
+    if (!_canSwitchToMpv) return;
+    if (kDebugMode) debugPrint('system player error: $error');
+    // Keep playing only if it was playing, or the error just stopped it.
+    final stoppedAt = _systemStoppedAt;
+    final resume =
+        playerStatus.isPlaying ||
+        (stoppedAt != null &&
+            DateTime.now().difference(stoppedAt) < const Duration(seconds: 1));
+    await _continueWithMpv(
+      resume: resume,
+      note: '系统播放器出错，已改用内置播放器\n$error',
+      noteTime: const Duration(seconds: 5),
+    );
+  }
+
+  void _onSystemPlayingChanged(bool playing) {
+    // [pause] sets [playerStatus] before this event arrives, so a stop seen
+    // while still "playing" came from the player itself (an error, or AVKit's
+    // own controls in PiP).
+    _systemStoppedAt = !playing && playerStatus.isPlaying
+        ? DateTime.now()
+        : null;
+    _onPlayingChanged(playing);
+  }
+
+  void _startSystemListeners(SystemPlayer player) {
+    _systemSubscriptions = [
+      player.playing.listen(_onSystemPlayingChanged),
+      player.completed.listen((_) => _onCompleted()),
+      player.position.listen(_onPosition),
+      player.duration.listen(_onDuration),
+      player.buffered.listen(_onBuffered),
+      player.buffering.listen(_onBuffering),
+      player.error.listen(_fallbackToMpv),
+      player.fastForward.listen(_onSystemFastForward),
+    ];
+  }
+
+  late final buffer = Pref.initBuffer(_playbackSpeed.value);
+  late final liveBuffer = Pref.initLiveBuffer();
+
+  // 配置播放器
+  /// [plan] (iOS) may replace [dataSource] and adds per-file options. [note]
+  /// is shown together with the plan's toast, for [noteTime] if given.
+  Future<void> _createVideoController(
+    DataSource dataSource,
+    Duration? seekTo,
+    Volume? volume,
+    int? rotate, {
+    bool Function()? isStale,
+    MpvPlan? plan,
+    String? note,
+    Duration? noteTime,
+  }) async {
+    isBuffering.value = false;
+    _heartDuration = 0;
+    danmakuController?.clear();
+
+    final player = await _ensurePlayer();
+    if (player == null || (isStale?.call() ?? false)) return;
+
+    final toast = [?note, ?plan?.toast].join('\n');
+    if (toast.isNotEmpty) {
+      SmartDialog.showToast(
+        toast,
+        displayTime:
+            noteTime ??
+            (plan?.toast == null ? null : const Duration(seconds: 4)),
+      );
+    }
+    if (plan != null) {
+      plan.onUse?.call();
+      if (plan.dataSource case final source?) {
+        dataSource = this.dataSource = source;
       }
     }
 
@@ -1062,6 +1528,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       else
         ...buffer,
       'video-rotate': ?rotate?.toString(),
+      ...?plan?.extras,
     };
 
     final generation = ++_ripperGeneration;
@@ -1128,11 +1595,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     assert(!isLive || seekTo == null);
     _ripperRestarting = true;
     await player.open(
-      Media(
-        video,
-        start: seekTo,
-        extras: extras.isEmpty ? null : extras,
-      ),
+      Media(video, start: seekTo, extras: extras.isEmpty ? null : extras),
       play: false,
     );
   }
@@ -1140,6 +1603,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void>? refreshPlayer() {
     if (dataSource is FileSource) {
       return null;
+    }
+    if (usingSystemPlayer.value) {
+      return _systemPlayer!
+          .load(
+            _systemSource!,
+            headers: systemPlayerHeaders,
+            start: currentPosition,
+            bufferSec: Pref.bufferSec,
+          )
+          .then((_) => _systemPlayer?.play());
     }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
       return _reopen(ctr);
@@ -1149,7 +1622,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   Future<void> _reopen(Player ctr) async {
     // The media's proxy URLs only work while the proxy keeps its port.
+    final generation = _ripperGeneration;
     await _reviveRipperProxy();
+    if (generation != _ripperGeneration || ctr.current.isEmpty) return;
     if (_refreshPlayUrlIfStale(ctr.state.position, pause: false)) return;
     var media = ctr.current.last;
     if (!isLive) media = media.copyWith(start: ctr.state.position);
@@ -1158,19 +1633,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   // 开始播放
-  Future<void> _initializePlayer() async {
+  Future<void> _initializePlayer({bool? autoPlay}) async {
     if (_instance == null) return;
     // 设置倍速
-    if (_videoPlayerController != null) {
-      final speed = isLive ? 1.0 : playbackSpeed;
-      if (_videoPlayerController!.state.rate != speed) {
+    if (_videoPlayerController != null || usingSystemPlayer.value) {
+      // The speed the user chose; the system player gets it capped.
+      final speed = isLive ? 1.0 : _playbackSpeed.value;
+      if (_engineRate != _clampSpeed(speed)) {
         await setPlaybackSpeed(speed);
       }
     }
     _initVideoFit();
 
     // 自动播放
-    if (_autoPlay) {
+    if (autoPlay ?? _autoPlay) {
       playIfExists();
     }
   }
@@ -1183,10 +1659,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   void _startWakeLockTimer() {
     _wakeLockTimer?.cancel();
-    _wakeLockTimer = Timer(
-      const Duration(milliseconds: 500),
-      _stopWakeLock,
-    );
+    _wakeLockTimer = Timer(const Duration(milliseconds: 500), _stopWakeLock);
   }
 
   void _stopWakeLockTimer() {
@@ -1204,7 +1677,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       playerStatus,
       isBuffering.value,
       isLive,
-      position: position ?? _videoPlayerController!.state.position,
+      position: position ?? currentPosition,
       speed: playbackSpeed,
       debugLabel: debugLabel,
     );
@@ -1212,88 +1685,54 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   /// 播放事件监听
+  void _startHwdecRecovery(NativePlayer player) {
+    final hwdec = this.hwdec;
+    if (!Platform.isIOS || hwdec == null) return;
+    final recovery = _hwdecRecovery = IOSHwdecRecovery(
+      getCurrent: () => player.getProperty('hwdec-current'),
+      isPlaying: () => player.state.playing,
+      reinit: () {
+        if (kDebugMode) debugPrint('restoring hwdec after background');
+        // Changing the option reinitializes the decoder, which clears mpv's
+        // record of the failed hwdec. Setting the same value may not count.
+        player
+          ..setProperty('hwdec', 'no')
+          ..setProperty('hwdec', hwdec);
+      },
+    );
+    _hwdecLifecycleListener = AppLifecycleListener(
+      onStateChange: recovery.onLifecycleChanged,
+    );
+  }
+
+  void _stopHwdecRecovery() {
+    _hwdecLifecycleListener?.dispose();
+    _hwdecLifecycleListener = null;
+    _hwdecRecovery?.dispose();
+    _hwdecRecovery = null;
+  }
+
   void _startListeners(NativePlayer player) {
     assert(_subscriptions == null);
+    _startHwdecRecovery(player);
     final stream = player.stream;
     _subscriptions = [
-      /// playing
-      stream.playing.listen((bool playing) {
-        if (playing) {
-          playerStatus = .playing;
-          _stopWakeLockTimer();
-          _updatePlaybackState();
-          WakelockPlus.enable();
-
-          if (_isAutoEnterPip) {
-            if (_isCurrVideoPage) {
-              enterPip(autoEnter: true);
-            } else {
-              _disableAutoEnterPip();
-            }
-          }
-        } else {
-          playerStatus = .paused;
-          _startWakeLockTimer();
-          _disableAutoEnterPip();
-          _updateIOSPip();
-        }
-
-        for (final element in _statusListeners) {
-          element(playing ? .playing : .paused);
-        }
-
-        final seconds = videoPlayerController!.state.position.inSeconds;
-        if (seconds != 0) {
-          makeHeartBeat(seconds, type: .status);
-        }
-      }),
-
-      ///completed
+      stream.playing.listen(_onPlayingChanged),
       stream.completed.listen((bool completed) {
-        if (completed) {
-          if (_recoverEarlyEnd(player)) return;
-          playerStatus = .completed;
-          _startWakeLockTimer();
-
-          for (final element in _statusListeners) {
-            element(.completed);
-          }
-
-          makeHeartBeat(-1, type: .completed);
-        }
+        if (!completed || usingSystemPlayer.value) return;
+        if (!_recoverEarlyEnd(player)) _onCompleted();
       }),
-
-      /// position
-      stream.position.listen((Duration position) {
+      stream.position.listen((position) {
         _ripperProxy?.autoConcurrency?.buffer(
           (player.state.buffer - position).inMilliseconds / 1000,
           player.state.playing && !_ripperRestarting,
           cacheFull: () => player.getProperty('demuxer-cache-idle') == 'yes',
         );
-        final posInSeconds = position.inSeconds;
-
-        if (posInSeconds != this.position.value) {
-          if (posInSeconds == 0 && playerStatus.isPlaying) {
-            _updatePlaybackState(position: position);
-          }
-
-          this.position.value = posInSeconds;
-
-          makeHeartBeat(posInSeconds);
-        }
-
-        for (final element in _positionListeners) {
-          element(position);
-        }
+        _onPosition(position);
       }),
-      stream.duration.listen((Duration duration) {
-        updateDuration(duration);
-        _updateIOSPip();
-      }),
-      stream.buffer.listen((Duration buffer) {
-        buffered.value = buffer.inSeconds;
-      }),
-      stream.buffering.listen((bool buffering) {
+      stream.duration.listen(_onDuration),
+      stream.buffer.listen(_onBuffered),
+      stream.buffering.listen((buffering) {
         if (buffering &&
             !isBuffering.value &&
             !_ripperRestarting &&
@@ -1302,11 +1741,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           _ripperProxy?.autoConcurrency?.stall();
         }
         if (!buffering) _ripperRestarting = false;
-        isBuffering.value = buffering;
-        if (!playerStatus.isCompleted) {
-          _stopWakeLockTimer();
-          _updatePlaybackState();
-        }
+        _onBuffering(buffering);
       }),
       if (kDebugMode)
         stream.log.listen(((PlayerLog log) {
@@ -1381,8 +1816,94 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     ];
   }
 
+  // Shared by the mpv and system player listeners.
+  void _onPlayingChanged(bool playing) {
+    if (playing) {
+      _hwdecRecovery?.onPlaying();
+      playerStatus = .playing;
+      _stopWakeLockTimer();
+      _updatePlaybackState();
+      WakelockPlus.enable();
+
+      if (_isAutoEnterPip) {
+        if (_isCurrVideoPage) {
+          enterPip(autoEnter: true);
+        } else {
+          _disableAutoEnterPip();
+        }
+      }
+    } else {
+      playerStatus = .paused;
+      _startWakeLockTimer();
+      _disableAutoEnterPip();
+      _updateIOSPip();
+    }
+
+    // A listener may remove itself while called.
+    for (final element in _statusListeners.toList()) {
+      element(playing ? .playing : .paused);
+    }
+
+    final seconds = currentPosition.inSeconds;
+    if (seconds != 0) {
+      makeHeartBeat(seconds, type: .status);
+    }
+  }
+
+  void _onCompleted() {
+    playerStatus = .completed;
+    _startWakeLockTimer();
+
+    for (final element in _statusListeners.toList()) {
+      element(.completed);
+    }
+
+    makeHeartBeat(-1, type: .completed);
+  }
+
+  void _onPosition(Duration position) {
+    final posInSeconds = position.inSeconds;
+
+    if (posInSeconds != this.position.value) {
+      if (posInSeconds == 0 && playerStatus.isPlaying) {
+        _updatePlaybackState(position: position);
+      }
+
+      this.position.value = posInSeconds;
+
+      makeHeartBeat(posInSeconds);
+    }
+
+    // A listener may remove itself while called (e.g. the segment preview in
+    // the post panel), which a live iteration would not allow.
+    for (final element in _positionListeners.toList()) {
+      element(position);
+    }
+    _positionStream.add(position);
+    if (_systemCues != null) _updateSystemSubtitle();
+  }
+
+  void _onDuration(Duration duration) {
+    updateDuration(duration);
+    _updateIOSPip();
+  }
+
+  void _onBuffered(Duration buffer) {
+    buffered.value = buffer.inSeconds;
+    _bufferStream.add(buffer);
+  }
+
+  void _onBuffering(bool buffering) {
+    isBuffering.value = buffering;
+    if (!playerStatus.isCompleted) {
+      _stopWakeLockTimer();
+      _updatePlaybackState();
+    }
+  }
+
   /// 移除事件监听
   void _removeListeners() {
+    _stopHwdecRecovery();
     _subscriptions?.forEach((e) => e.cancel());
     _subscriptions?.clear();
     _subscriptions = null;
@@ -1392,8 +1913,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> seekTo(Duration position) async {
     if (_playerCount == 0) return;
     // A seek outside the buffer needs new requests. When paused, play() does.
+    final generation = _ripperGeneration;
     await _reviveRipperProxy();
-    if (_playerCount == 0) return;
+    if (generation != _ripperGeneration || _playerCount == 0) return;
     if (playerStatus.isPlaying && _refreshPlayUrlIfStale(position)) return;
 
     _heartDuration = position.inSeconds;
@@ -1401,28 +1923,114 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     danmakuController?.clear();
     _ripperRestarting = true;
     try {
-      await _videoPlayerController?.seek(position);
+      if (usingSystemPlayer.value) {
+        await _systemPlayer!.seek(position);
+        if (_systemCues != null) _updateSystemSubtitle();
+      } else {
+        await _videoPlayerController?.seek(position);
+      }
       _updateIOSPip(position);
     } catch (e) {
       if (kDebugMode) debugPrint('seek failed: $e');
     }
   }
 
-  /// 设置倍速
-  Future<void> setPlaybackSpeed(double speed) async {
-    lastPlaybackSpeed = playbackSpeed;
+  /// AVPlayer plays every ready item at up to 2x, and faster only when the
+  /// item reports canPlayFastForward. Downloads do; online videos, HLS
+  /// playlists without an I-frame playlist, never do. Faster than 2x AVPlayer
+  /// fakes their playback by pausing, seeking and playing, so it shows
+  /// "loading" all the time. Buffering settings cannot change that.
+  static const systemPlayerMaxSpeed = 2.0;
 
-    if (speed == _videoPlayerController?.state.rate) return;
+  /// The fastest the system player plays an item that reports
+  /// canPlayFastForward. That does not promise smooth playback: AVPlayer may
+  /// fall back to showing keyframes only, the more likely the faster it plays
+  /// 4K HDR or Dolby Vision. Raise it once that is tried on devices.
+  static const systemPlayerFastForwardMaxSpeed = 3.0;
 
-    await _videoPlayerController?.setRate(speed);
+  /// The fastest the system player plays its current item; null while mpv
+  /// plays.
+  double? get _systemMaxSpeed => !usingSystemPlayer.value
+      ? null
+      : _systemPlayer?.canPlayFastForward == true
+      ? systemPlayerFastForwardMaxSpeed
+      : systemPlayerMaxSpeed;
+
+  double _clampSpeed(double speed) => min(speed, _systemMaxSpeed ?? speed);
+
+  /// 倍速菜单里可选的倍速
+  /// SDR keeps the faster speeds: picking one moves it to mpv (see
+  /// [setPlaybackSpeed]).
+  List<double> get speedOptions => switch (_systemMaxSpeed) {
+    final limit? when _systemSource?.isHdr != false =>
+      speedList.where((e) => e <= limit).toList(),
+    _ => speedList,
+  };
+
+  /// The system player found out whether it can play the item faster than
+  /// 2x (it can tell once the item is ready): play the chosen speed again
+  /// under the new cap.
+  void _onSystemFastForward(bool _) {
+    if (!usingSystemPlayer.value) return;
+    // What shows the speed reads the cap, which is not observable itself.
+    _playbackSpeed.refresh();
+    // Releasing it goes back to the chosen speed under the new cap.
+    if (longPressStatus.value) return;
+    final speed = _playbackSpeed.value;
+    if (_engineRate != _clampSpeed(speed)) setPlaybackSpeed(speed);
+  }
+
+  /// 以 [base] 为当前倍速时，长按使用的倍速
+  double _longPressSpeedFor(double base) =>
+      _clampSpeed(enableAutoLongPressSpeed ? base * 2 : longPressSpeed);
+
+  /// 长按时提示的倍速
+  double get longPressDisplaySpeed => _longPressSpeedFor(
+    longPressStatus.value ? lastPlaybackSpeed : playbackSpeed,
+  );
+
+  /// 设置倍速。保存用户选的 [speed]，交给系统播放器时才压到
+  /// 它的上限（[_clampSpeed]），换回 mpv 后仍按原倍速播放。
+  /// [fromMenu]: picked in the speed menu. An SDR video the system player
+  /// cannot play that fast moves to mpv; HDR stays capped, and so does long
+  /// press (each move reloads the video).
+  Future<void> setPlaybackSpeed(double speed, {bool fromMenu = false}) async {
+    final rate = _clampSpeed(speed);
+    if (fromMenu &&
+        speed > rate &&
+        _systemSource?.isHdr == false &&
+        _canSwitchToMpv) {
+      // [_initializePlayer] plays it once mpv has the video.
+      _playbackSpeed.value = speed;
+      return _continueWithMpv(
+        resume: playerStatus.isPlaying,
+        note: '倍速超过 ${rate}x，已改用内置播放器',
+      );
+    }
+    lastPlaybackSpeed = _playbackSpeed.value;
+
+    if (rate == _engineRate) {
+      if (!isLive) _playbackSpeed.value = speed;
+      return;
+    }
+
+    if (usingSystemPlayer.value) {
+      await _systemPlayer!.setRate(rate);
+    } else {
+      await _videoPlayerController?.setRate(rate);
+    }
     if (!isLive) _playbackSpeed.value = speed;
     _updatePlaybackState();
+    _updateDanmakuSpeed(rate);
+  }
+
+  void _updateDanmakuSpeed(double rate) {
     if (danmakuController != null) {
       try {
         danmakuController?.updateOption(
           danmakuController!.option.copyWith(
-            duration: DanmakuOptions.danmakuDuration / speed,
-            staticDuration: DanmakuOptions.danmakuStaticDuration / speed,
+            duration: DanmakuOptions.danmakuDuration / rate,
+            staticDuration: DanmakuOptions.danmakuStaticDuration / rate,
           ),
         );
       } catch (_) {}
@@ -1436,21 +2044,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (hideControls) controls = false;
     // Also the way back from the lock screen's play button, while the app
     // stays in the background.
+    final generation = _ripperGeneration;
     await _reviveRipperProxy();
-    if (_playerCount == 0) return;
-    if (_refreshPlayUrlIfStale(
-      repeat
-          ? Duration.zero
-          : _videoPlayerController?.state.position ?? Duration.zero,
-    )) {
+    if (generation != _ripperGeneration || _playerCount == 0) return;
+    if (_refreshPlayUrlIfStale(repeat ? Duration.zero : currentPosition)) {
       return;
     }
     // repeat为true，将从头播放
     if (repeat) {
       await seekTo(Duration.zero);
+      if (generation != _ripperGeneration || _playerCount == 0) return;
     }
 
-    await _videoPlayerController?.play();
+    if (usingSystemPlayer.value) {
+      await _systemPlayer!.play();
+    } else {
+      await _videoPlayerController?.play();
+    }
 
     audioSessionHandler?.setActive(true);
 
@@ -1459,7 +2069,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
-    await _videoPlayerController?.pause();
+    if (usingSystemPlayer.value) {
+      await _systemPlayer!.pause();
+    } else {
+      await _videoPlayerController?.pause();
+    }
     playerStatus = .paused;
 
     // 主动暂停时让出音频焦点
@@ -1579,9 +2193,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (playerStatus.isPlaying) {
         longPressStatus.value = val;
         HapticFeedback.lightImpact();
-        await setPlaybackSpeed(
-          enableAutoLongPressSpeed ? playbackSpeed * 2 : longPressSpeed,
-        );
+        await setPlaybackSpeed(_longPressSpeedFor(playbackSpeed));
       }
     } else {
       // if (kDebugMode) debugPrint('$playbackSpeed');
@@ -1591,17 +2203,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   bool get isCompleted =>
-      videoPlayerController!.state.completed ||
+      (usingSystemPlayer.value
+          ? playerStatus.isCompleted
+          : videoPlayerController!.state.completed) ||
       durationInMilliseconds - positionInMilliseconds <= 50;
 
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
     if (!isLive && isCompleted) {
-      await _reviveRipperProxy();
-      if (_refreshPlayUrlIfStale(Duration.zero)) return;
-      await videoPlayerController!.seek(Duration.zero);
-      await videoPlayerController!.play();
-    } else if (videoPlayerController!.state.playing) {
+      await play(repeat: true, hideControls: false);
+    } else if (_enginePlaying) {
       await pause();
     } else {
       await play(hideControls: false);
@@ -1620,11 +2231,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onForward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position + duration);
+    onForwardBackward(currentPosition + duration);
   }
 
   void onBackward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position - duration);
+    onForwardBackward(currentPosition - duration);
   }
 
   void multiBackwardStart([_]) {
@@ -1643,7 +2254,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   void onForwardBackward(Duration duration) {
     seekTo(
-      duration.clamp(Duration.zero, videoPlayerController!.state.duration),
+      duration.clamp(
+        Duration.zero,
+        Duration(milliseconds: durationInMilliseconds),
+      ),
     ).whenComplete(play);
   }
 
@@ -1685,7 +2299,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   double screenRatio = 0.0;
   bool isManualFS = true;
   late final FullScreenMode mode = Pref.fullScreenMode;
-  late final horizontalScreen = Pref.horizontalScreen;
+  // 折叠屏展开/合上时会变化，不能缓存
+  bool get horizontalScreen => Pref.horizontalScreen;
   late final removeSafeArea = Pref.removeSafeArea;
 
   Future<void>? changeOrientation({
@@ -1749,7 +2364,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           if (!removeSafeArea) {
             showSystemBar();
           }
-          if (orientation == null && mode == .none) {
+          final foldChanged = IOSFoldableHelper.consumePendingOrientation();
+          if (orientation == null && mode == .none && !foldChanged) {
             return;
           }
           await resetScreenRotation();
@@ -1917,6 +2533,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _removeListeners();
+    _closeSystemPlayer();
+    _subtitleTimer?.cancel();
+    systemSubtitle.dispose();
+    _positionStream.close();
+    _bufferStream.close();
     _positionListeners.clear();
     _statusListeners.clear();
     _stopWakeLockTimer();
@@ -2006,7 +2627,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_screenshotState > 0) return;
     _screenshotState = 1;
     SmartDialog.showToast('截图中');
-    final image = await videoPlayerController?.screenshot();
+    final image = usingSystemPlayer.value
+        ? await _systemScreenshot()
+        : await videoPlayerController?.screenshot();
     if (image != null) {
       SmartDialog.showToast('点击弹窗或按 Enter 保存截图');
       await showDialog(

@@ -7,9 +7,11 @@ import 'package:PiliPlus/common/widgets/flutter/refresh_indicator.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/common/widgets/image_viewer/hero.dart';
 import 'package:PiliPlus/common/widgets/marquee.dart';
+import 'package:PiliPlus/common/widgets/scaffold/floating_app_bar_scaffold.dart';
 import 'package:PiliPlus/common/widgets/scaffold/mini_scaffold.dart';
 import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/common/widgets/selection_text.dart';
+import 'package:PiliPlus/common/widgets/sliver/sliver_pinned_gap.dart';
 import 'package:PiliPlus/common/widgets/sliver/sliver_to_box_adapter.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/music.dart';
@@ -27,6 +29,7 @@ import 'package:PiliPlus/utils/extension/iterable_ext.dart';
 import 'package:PiliPlus/utils/extension/num_ext.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
 import 'package:PiliPlus/utils/grid.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/num_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/share_utils.dart';
@@ -54,11 +57,22 @@ class _MusicDetailPageState extends CommonDynPageState<MusicDetailPage> {
   @override
   dynamic get arguments => null;
 
+  /// 顶栏是否浮在内容上面，见 [build]
+  bool _floatingAppBar = false;
+
   @override
   Widget build(BuildContext context) {
+    // iPhone Duo：返回键在竖状态栏里，竖屏时顶栏只在往上滑过歌曲卡片后才显示
+    // 歌名。和动态详情页一样，顶栏改为浮在内容上面、平时隐藏，顶部不再空出
+    // 一条；评论栏吸顶时停在顶栏下面（见 [_buildBody]）
+    _floatingAppBar =
+        isPortrait && IOSNativeTabBar.hidesPageBackButton(context);
     return fabAnimWrapper(
-      child: SimpleScaffold(
-        appBar: _buildAppBar(),
+      // 开合时 [_floatingAppBar] 会变，树的结构保持不变，滚动位置不丢
+      child: FloatingAppBarScaffold(
+        floating: _floatingAppBar,
+        showFloatingAppBar: controller.showTitle,
+        appBarBuilder: _buildAppBar,
         body: Padding(
           padding: EdgeInsets.only(left: padding.left, right: padding.right),
           child: isPortrait
@@ -130,6 +144,8 @@ class _MusicDetailPageState extends CommonDynPageState<MusicDetailPage> {
                 SliverToBoxAdapter(
                   child: _buildChart(response, maxWidth),
                 ),
+                // 一直保留，不浮动时高度为 0，免得开合时列表的结构变化
+                SliverPinnedGap(extent: _floatingAppBar ? kToolbarHeight : 0),
                 buildReplyHeader(),
                 Obx(() => replyList(controller.loadingState.value)),
               ],
@@ -563,7 +579,7 @@ class _MusicDetailPageState extends CommonDynPageState<MusicDetailPage> {
                   _buildRank(
                     item.musicRelation,
                     '使用稿件量',
-                    () => Get.to(
+                    () => Get.toSafe(
                       const MusicRecommendPage(),
                       arguments: (id: controller.musicId, item: item),
                     ),

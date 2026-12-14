@@ -9,13 +9,14 @@ import 'package:PiliPlus/common/widgets/flutter/text_field/controller.dart';
 import 'package:PiliPlus/common/widgets/gesture/horizontal_drag_gesture_recognizer.dart';
 import 'package:PiliPlus/common/widgets/pair.dart';
 import 'package:PiliPlus/common/widgets/refresh_indicator.dart';
+import 'package:PiliPlus/common/widgets/scaffold/floating_app_bar_scaffold.dart';
 import 'package:PiliPlus/common/widgets/scaffold/mini_scaffold.dart';
-import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/common/widgets/scroll_behavior.dart'
     show NoOverscrollIndicator;
 import 'package:PiliPlus/common/widgets/scroll_physics.dart'
     show ReloadScrollPhysics, platformAlwaysClampingPhysics;
 import 'package:PiliPlus/common/widgets/sliver/sliver_floating_header.dart';
+import 'package:PiliPlus/common/widgets/sliver/sliver_pinned_gap.dart';
 import 'package:PiliPlus/common/widgets/sliver/sliver_to_box_adapter.dart';
 import 'package:PiliPlus/common/widgets/tap_region_surface.dart';
 import 'package:PiliPlus/http/constants.dart';
@@ -34,7 +35,10 @@ import 'package:PiliPlus/pages/dynamics_create/view.dart';
 import 'package:PiliPlus/pages/dynamics_detail/controller.dart';
 import 'package:PiliPlus/pages/dynamics_repost/view.dart';
 import 'package:PiliPlus/utils/extension/get_ext.dart';
+import 'package:PiliPlus/utils/feed_back.dart';
 import 'package:PiliPlus/utils/grid.dart';
+import 'package:PiliPlus/utils/ios/native_page_actions.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/num_utils.dart';
 import 'package:PiliPlus/utils/reply_scheme_helper.dart';
 import 'package:PiliPlus/utils/request_utils.dart';
@@ -57,6 +61,9 @@ class _DynamicDetailPageState extends CommonDynPageMultiState<DynamicDetailPage>
   late final DynamicDetailController controller;
   late final DynRepostController _repostController;
   late final DynLikeController _likeController;
+
+  /// 顶栏是否浮在内容上面，见 [build]
+  bool _floatingAppBar = false;
 
   late final RxBool _isRefreshing = false.obs;
 
@@ -102,16 +109,166 @@ class _DynamicDetailPageState extends CommonDynPageMultiState<DynamicDetailPage>
   @override
   void dispose() {
     _scrollable = null;
+    if (_nativeRoute case final route?) {
+      IOSNativeTabBar.removePageActions(route);
+    }
+    _statVersion.dispose();
     super.dispose();
   }
 
+  // iPhone Duo：底部操作栏的转发、分享、评论、点赞也放进竖状态栏。两边共用
+  // 下面的方法，任何一边操作后，两边的数字一起更新
+
+  ModalRoute<dynamic>? _nativeRoute;
+  bool _nativeUpdateScheduled = false;
+
+  /// 转发数、点赞状态变了，底部操作栏据此重建
+  final _statVersion = ValueNotifier(0);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != _nativeRoute) {
+      if (_nativeRoute case final previous?) {
+        IOSNativeTabBar.removePageActions(previous);
+      }
+      _nativeRoute = route;
+      _scheduleNativeActions();
+    }
+  }
+
+  void _onStatChanged() {
+    if (!mounted) return;
+    _statVersion.value++;
+    _scheduleNativeActions();
+  }
+
+  void _scheduleNativeActions() {
+    if (!IOSNativeTabBar.isAvailable || _nativeUpdateScheduled) return;
+    _nativeUpdateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _nativeUpdateScheduled = false;
+      if (mounted) _publishNativeActions();
+    });
+  }
+
+  void _publishNativeActions() {
+    final route = _nativeRoute;
+    if (route == null) return;
+    final stat = controller.dynItem.modules.moduleStat;
+    // 和底部操作栏一样：有数量时显示数量，没有时显示文字
+    String caption(DynamicStat? stat, String text) =>
+        stat?.count == null ? text : NumUtils.compactCount(stat!.count!);
+    IOSNativeTabBar.setPageActions(
+      route: route,
+      // 从上到下：点赞、评论、转发（带数量）、分享（只放图标），最下面单独
+      // 一个发评论（代替页面上的绿色悬浮按钮）。设置里关掉了动态操作栏时
+      // 只放发评论。
+      // 通话时竖栏顶部更高、下面更短，按钮要尽量紧凑，否则系统会把放不下的
+      // 收进 ⋯ 菜单
+      actions: [
+        if (controller.showDynActionBar) ...[
+          NativePageAction(
+            id: 'like',
+            title: '点赞',
+            count: caption(stat?.like, '点赞'),
+            selected: stat?.like?.status ?? false,
+            selectedColor: theme.colorScheme.primary.toARGB32(),
+          ),
+          NativePageAction(
+            id: 'comment',
+            title: '评论',
+            count: caption(stat?.comment, '评论'),
+          ),
+          NativePageAction(
+            id: 'repost',
+            title: '转发',
+            count: caption(stat?.forward, '转发'),
+          ),
+          // 分享不带数量也不写字
+          const NativePageAction(id: 'share', title: '分享'),
+        ],
+        const NativePageAction(id: 'reply', title: '发评论', standalone: true),
+      ],
+      onAction: _onNativeAction,
+    );
+  }
+
+  void _reply() {
+    try {
+      feedBack();
+      controller.onReply(
+        null,
+        oid: controller.oid,
+        replyType: controller.replyType,
+        mentionItem: controller.mentionItem,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _onNativeAction(String id) async {
+    if (!mounted || !(_nativeRoute?.isCurrent ?? false)) return;
+    switch (id) {
+      case 'repost':
+        _repost();
+      case 'share':
+        _share();
+      case 'comment':
+        _jumpToComment();
+      case 'like':
+        await _like();
+      case 'reply':
+        _reply();
+    }
+  }
+
+  void _repost() {
+    final dynItem = controller.dynItem;
+    final forward = dynItem.modules.moduleStat?.forward;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (context) => RepostPanel(
+        item: dynItem,
+        onSuccess: () {
+          if (forward != null) {
+            forward.count = (forward.count ?? 0) + 1;
+            _onStatChanged();
+          }
+        },
+        replyInfo: (oid: controller.oid, replyType: controller.replyType),
+        mentionItem: dynItem.modules.moduleAuthor?.mentionItem,
+      ),
+    );
+  }
+
+  void _share() => ShareUtils.shareText(
+    '${HttpString.opusBaseUrl}/${controller.dynItem.idStr}',
+  );
+
+  Future<void> _like() => RequestUtils.onLikeDynamic(
+    controller.dynItem,
+    controller.dynItem.modules.moduleStat?.like?.status ?? false,
+    _onStatChanged,
+  );
+
   @override
   Widget build(BuildContext context) {
+    // iPhone Duo：返回键在竖状态栏里，竖屏时顶栏只在往上滑过作者后才显示
+    // 作者。顶栏改为浮在内容上面、平时隐藏，顶部不再空出一条，作者直接在最上面；
+    // 标签栏滑到顶时停在顶栏下面（见 [_buildPortrait]）
+    _floatingAppBar =
+        isPortrait && IOSNativeTabBar.hidesPageBackButton(context);
     return SelectionTapRegionSurface(
       /// apply `lib/scripts/scrollable.patch`
       isScrolling: () => _scrollable?.shouldIgnorePointer ?? false,
-      child: SimpleScaffold(
-        appBar: _buildAppBar(),
+      // 开合时 [_floatingAppBar] 会变，树的结构保持不变，滚动位置不丢
+      child: FloatingAppBarScaffold(
+        floating: _floatingAppBar,
+        showFloatingAppBar: controller.showTitle,
+        appBarBuilder: _buildAppBar,
         body: Padding(
           padding: EdgeInsets.only(left: padding.left, right: padding.right),
           child: _buildBody(),
@@ -423,7 +580,11 @@ class _DynamicDetailPageState extends CommonDynPageMultiState<DynamicDetailPage>
       child: NestedScrollView(
         scrollBehavior: const NoOverscrollIndicator(),
         headerSliverBuilder: (context, innerBoxIsScrolled) {
-          return [_buildDynPanel()];
+          return [
+            _buildDynPanel(),
+            // 一直保留，不浮动时高度为 0，免得开合时头部的结构变化
+            SliverPinnedGap(extent: _floatingAppBar ? kToolbarHeight : 0),
+          ];
         },
         body: Column(
           children: [
@@ -486,9 +647,17 @@ class _DynamicDetailPageState extends CommonDynPageMultiState<DynamicDetailPage>
     return fabAnimWrapper(child: child);
   }
 
+  /// iPhone Duo：发评论放进了竖状态栏，页面上的悬浮按钮这时不显示
+  Widget _unlessInRail(Widget child) => ValueListenableBuilder(
+    valueListenable: IOSNativeTabBar.pageActionsVisible,
+    builder: (context, inRail, child) =>
+        inRail ? const SizedBox.shrink() : child!,
+    child: child,
+  );
+
   Widget _buildBottom() {
     if (!controller.showDynActionBar) {
-      return fabButton;
+      return _unlessInRail(fabButton);
     }
 
     final primary = theme.colorScheme.primary;
@@ -533,12 +702,14 @@ class _DynamicDetailPageState extends CommonDynPageMultiState<DynamicDetailPage>
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(
-              right: kFloatingActionButtonMargin,
-              bottom: kFloatingActionButtonMargin,
+          _unlessInRail(
+            Padding(
+              padding: const EdgeInsets.only(
+                right: kFloatingActionButtonMargin,
+                bottom: kFloatingActionButtonMargin,
+              ),
+              child: replyButton,
             ),
-            child: replyButton,
           ),
           Container(
             decoration: BoxDecoration(
@@ -550,83 +721,46 @@ class _DynamicDetailPageState extends CommonDynPageMultiState<DynamicDetailPage>
               ),
             ),
             padding: EdgeInsets.only(bottom: padding.bottom),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Builder(
-                    builder: (btnContext) {
-                      final forward = moduleStat?.forward;
-                      return textIconButton(
-                        icon: FontAwesomeIcons.shareFromSquare,
-                        text: '转发',
-                        stat: forward,
-                        onPressed: (_) => showModalBottomSheet(
-                          context: context,
-                          isScrollControlled: true,
-                          useSafeArea: true,
-                          builder: (context) => RepostPanel(
-                            item: dynItem,
-                            onSuccess: () {
-                              if (forward != null) {
-                                int count = forward.count ?? 0;
-                                forward.count = count + 1;
-                                if (btnContext.mounted) {
-                                  (btnContext as Element).markNeedsBuild();
-                                }
-                              }
-                            },
-                            replyInfo: (
-                              oid: controller.oid,
-                              replyType: controller.replyType,
-                            ),
-                            mentionItem:
-                                dynItem.modules.moduleAuthor?.mentionItem,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-                Expanded(
-                  child: textIconButton(
-                    icon: CustomIcons.share_node,
-                    text: '分享',
-                    stat: null,
-                    onPressed: (_) => ShareUtils.shareText(
-                      '${HttpString.opusBaseUrl}/${controller.dynItem.idStr}',
+            // 竖状态栏里点了转发或点赞，这里也要更新
+            child: ValueListenableBuilder(
+              valueListenable: _statVersion,
+              builder: (context, _, _) => Row(
+                children: [
+                  Expanded(
+                    child: textIconButton(
+                      icon: FontAwesomeIcons.shareFromSquare,
+                      text: '转发',
+                      stat: moduleStat?.forward,
+                      onPressed: (_) => _repost(),
                     ),
                   ),
-                ),
-                Expanded(
-                  child: textIconButton(
-                    icon: FontAwesomeIcons.comment,
-                    text: '评论',
-                    stat: moduleStat?.comment,
-                    onPressed: _jumpToComment,
+                  Expanded(
+                    child: textIconButton(
+                      icon: CustomIcons.share_node,
+                      text: '分享',
+                      stat: null,
+                      onPressed: (_) => _share(),
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: Builder(
-                    builder: (context) {
-                      return textIconButton(
-                        icon: FontAwesomeIcons.thumbsUp,
-                        activatedIcon: FontAwesomeIcons.solidThumbsUp,
-                        text: '点赞',
-                        stat: moduleStat?.like,
-                        onPressed: (iconColor) => RequestUtils.onLikeDynamic(
-                          dynItem,
-                          iconColor == primary,
-                          () {
-                            if (context.mounted) {
-                              (context as Element).markNeedsBuild();
-                            }
-                          },
-                        ),
-                      );
-                    },
+                  Expanded(
+                    child: textIconButton(
+                      icon: FontAwesomeIcons.comment,
+                      text: '评论',
+                      stat: moduleStat?.comment,
+                      onPressed: _jumpToComment,
+                    ),
                   ),
-                ),
-              ],
+                  Expanded(
+                    child: textIconButton(
+                      icon: FontAwesomeIcons.thumbsUp,
+                      activatedIcon: FontAwesomeIcons.solidThumbsUp,
+                      text: '点赞',
+                      stat: moduleStat?.like,
+                      onPressed: (_) => _like(),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ],

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:PiliPlus/common/widgets/rail_page_view.dart';
 import 'package:PiliPlus/common/assets.dart';
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/button/icon_button.dart';
@@ -45,6 +46,7 @@ import 'package:PiliPlus/utils/extension/num_ext.dart';
 import 'package:PiliPlus/utils/extension/size_ext.dart';
 import 'package:PiliPlus/utils/extension/theme_ext.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/max_screen_size.dart';
 import 'package:PiliPlus/utils/mobile_observer.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -487,7 +489,12 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     final videoHeight = isFullScreen
         ? maxHeight - (isWindowMode && !isPortrait ? 0 : padding.top)
         : height;
-    final bottomHeight = maxHeight - padding.top - height - kToolbarHeight;
+    // 展开竖屏时标题栏在状态栏那一行里（iPhone Duo），按它的底边计算
+    final bottomHeight =
+        maxHeight -
+        IOSNativeTabBar.appBarTop(context, safeTop: padding.top) -
+        height -
+        kToolbarHeight;
     return Column(
       children: [
         SizedBox(
@@ -784,32 +791,39 @@ class _LiveRoomPageState extends State<LiveRoomPage>
       padding: isFullScreen
           ? EdgeInsets.zero
           : EdgeInsets.only(left: padding.left, right: padding.right),
-      child: Row(
-        children: [
-          Container(
-            width: width,
-            height: height,
-            // 全屏时容器已经铺满，再留 padding.bottom 会顶掉一截视频高度，
-            // 表现为底部一条黑边（顶部没有）。全屏应直接铺到边缘。
-            margin: isFullScreen
-                ? EdgeInsets.zero
-                : EdgeInsets.only(bottom: padding.bottom),
-            child: videoPlayerPanel(
-              isFullScreen,
-              fill: Colors.transparent,
+      // The padding above takes the side insets, so the player controls must
+      // not add them again.
+      child: MediaQuery.removePadding(
+        context: context,
+        removeLeft: !isFullScreen,
+        removeRight: !isFullScreen,
+        child: Row(
+          children: [
+            Container(
               width: width,
               height: height,
+              // 全屏时容器已经铺满，再留 padding.bottom 会顶掉一截视频高度，
+              // 表现为底部一条黑边（顶部没有）。全屏应直接铺到边缘。
+              margin: isFullScreen
+                  ? EdgeInsets.zero
+                  : EdgeInsets.only(bottom: padding.bottom),
+              child: videoPlayerPanel(
+                isFullScreen,
+                fill: Colors.transparent,
+                width: width,
+                height: height,
+              ),
             ),
-          ),
-          Offstage(
-            offstage: isFullScreen,
-            child: SizedBox(
-              width: rightWidth,
-              height: videoHeight,
-              child: _buildBottomWidget,
+            Offstage(
+              offstage: isFullScreen,
+              child: SizedBox(
+                width: rightWidth,
+                height: videoHeight,
+                child: _buildBottomWidget,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -831,7 +845,7 @@ class _LiveRoomPageState extends State<LiveRoomPage>
     return Padding(
       padding: .only(bottom: 12, top: isPortrait ? 12 : 0),
       child: liveController.showSuperChat
-          ? PageView(
+          ? RailPageView(
               key: pageKey,
               controller: liveController.pageController,
               physics: tabBarScrollPhysics,

@@ -30,6 +30,7 @@ import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
 import 'package:PiliPlus/utils/extension/theme_ext.dart';
 import 'package:PiliPlus/utils/feed_back.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
@@ -191,9 +192,8 @@ abstract final class RequestUtils {
               DialogOption(
                 onPressed: () async {
                   Get.back();
-                  final result = await showModalBottomSheet<Set<int>>(
+                  final result = await IOSNativeTabBar.showSheet<Set<int>>(
                     context: context,
-                    useSafeArea: true,
                     isScrollControlled: true,
                     constraints: BoxConstraints(
                       maxWidth: min(640, MediaQuery.shortestSideOf(context)),

@@ -23,6 +23,8 @@ import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/extension/core_palettes_ext.dart';
 import 'package:PiliPlus/utils/extension/theme_ext.dart';
 import 'package:PiliPlus/utils/font_utils.dart';
+import 'package:PiliPlus/utils/ios/foldable_helper.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
 import 'package:PiliPlus/utils/json_file_handler.dart';
 import 'package:PiliPlus/utils/max_screen_size.dart';
@@ -95,10 +97,9 @@ Future<void> _initAppPath() async {
 void main() async {
   ScaledWidgetsFlutterBinding.ensureInitialized();
   LicenseRegistry.addLicense(() async* {
-    yield LicenseEntryWithLineBreaks(
-      ['Bilibili-thread-ripper'],
-      await rootBundle.loadString('docs/licenses/bilibili-thread-ripper.txt'),
-    );
+    yield LicenseEntryWithLineBreaks([
+      'Bilibili-thread-ripper',
+    ], await rootBundle.loadString('docs/licenses/bilibili-thread-ripper.txt'));
   });
   MediaKit.ensureInitialized();
   await _initAppPath();
@@ -123,14 +124,24 @@ void main() async {
 
   if (Platform.isAndroid) {
     MaxScreenSize.init();
-    // AudioService may start this Flutter engine before an Activity is
-    // attached. Keep its initialization off the UI startup critical path.
     unawaited(_setupAndroidServices());
   } else if (PlatformUtils.isMobile) {
+    if (Platform.isIOS) {
+      await IOSFoldableHelper.init();
+      // iPhone Duo 竖状态栏里的返回键，和 Esc 键走同一套逻辑
+      IOSNativeTabBar.onBack = () async => _onBack();
+      // 竖状态栏里有返回键时，页面左上角不再重复显示
+      AppBar.hideImpliedBackButton = IOSNativeTabBar.hidesPageBackButton;
+      // 展开竖屏时标题栏放进状态栏那一行
+      AppBar.statusBarRowPadding = IOSNativeTabBar.statusBarRowPadding;
+      // 视频页的对话框在整个屏幕里居中，不再让开已隐藏的竖状态栏
+      DialogRoute.safeAreaBuilder = IOSNativeTabBar.dialogSafeArea;
+    }
     await Future.wait([
       if (Pref.horizontalScreen) ?fullMode() else ?portraitUpMode(),
       setupServiceLocator(),
       if (Platform.isIOS) IOSPipHelper.init(),
+      if (Platform.isIOS) IOSNativeTabBar.init(),
     ]);
   } else if (Platform.isWindows) {
     if (await WebViewEnvironment.getAvailableVersion() != null) {
@@ -384,6 +395,7 @@ class MyApp extends StatelessWidget {
       navigatorObservers: [
         routeObserver,
         FlutterSmartDialog.observer,
+        if (Platform.isIOS) IOSNativeTabBar.navigationObserver,
       ],
       scrollBehavior: PlatformUtils.isDesktop
           ? const CustomScrollBehavior()
@@ -395,6 +407,13 @@ class MyApp extends StatelessWidget {
     final uiScale = Pref.uiScale;
     final mediaQuery = MediaQuery.of(context);
     final textScaler = TextScaler.linear(Pref.defaultTextScale);
+    if (Platform.isIOS) {
+      if (tmpPadding == null) {
+        // 放在下面的 MediaQuery 之内，以覆盖它的内边距
+        child = NativeSafeArea(scale: uiScale, child: child!);
+      }
+      child = TopBarRegionScope(child: NativeBackScope(child: child!));
+    }
     if (uiScale != 1.0) {
       child = MediaQuery(
         data: mediaQuery.copyWith(
@@ -418,10 +437,7 @@ class MyApp extends StatelessWidget {
       );
     }
     if (PlatformUtils.isDesktop) {
-      return BackDetector(
-        onBack: _onBack,
-        child: child,
-      );
+      return BackDetector(onBack: _onBack, child: child);
     }
     return child;
   }
