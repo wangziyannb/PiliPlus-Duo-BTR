@@ -1,0 +1,108 @@
+name: iOS Release
+on:
+  workflow_run:
+    workflows: [Check]
+    types: [completed]
+    branches: [release]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build a test IPA without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+concurrency:
+  group: ios-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release') ||
+      (vars.AUTO_RELEASE == 'true' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+      title: ${{ steps.plan.outputs.title }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - name: Plan release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("duo-btr-"))) | .tag_name')
+          python3 .github/ios-release/release.py plan "$(git rev-parse HEAD)" --prev "${previous%%$'\n'*}"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.release == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: xcode-27
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      TITLE: ${{ needs.plan.outputs.title }}
+      PUBLISH: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+      # Native asset hooks start with a filtered environment and run xcrun.
+      - name: Select the SDK for native build hooks
+        run: |
+          sudo xcode-select --switch "$DEVELOPER_DIR"
+          xcrun --sdk iphoneos --show-sdk-version
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pubspec.yaml
+      - name: Set version
+        shell: pwsh
+        run: lib/scripts/build.ps1 iOS
+      - name: Apply Flutter and app patches
+        shell: pwsh
+        run: lib/scripts/patch.ps1 iOS
+      - name: Build IPA
+        run: |
+          flutter build ios --release --no-codesign --dart-define-from-file=pili_release.json --no-pub
+          bash .github/ios-release/package.sh "$TAG" "$SHA" "$RUNNER_TEMP/dist"
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: PiliPlus-Duo-BTR-ios
+          path: ${{ runner.temp }}/dist/*
+      - name: Publish and refresh the SideStore source
+        if: env.PUBLISH == 'true'
+        run: |
+          if [[ "$(git ls-remote origin refs/heads/release | cut -f1)" != "$SHA" ]]; then
+            echo "A newer release commit is available."
+            exit 0
+          fi
+          checks=$(gh run list --workflow check.yml --commit "$SHA" --branch release --event push --json conclusion --jq 'any(.[]; .conclusion == "success")')
+          [[ "$checks" == true ]] || { echo 'The release push must pass Check before publication.'; exit 1; }
+          python3 .github/ios-release/release.py notes "$SHA" > "$RUNNER_TEMP/notes.md"
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .draft")
+          if [[ -z "$existing" ]]; then
+            gh release create "$TAG" --draft --target "$SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          if [[ "$existing" != false ]]; then
+            gh release upload "$TAG" "$RUNNER_TEMP"/dist/* --clobber
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          gh workflow run altstore.yml --ref release

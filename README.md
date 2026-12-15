@@ -1,39 +1,29 @@
-<div align="center">
-    <img width="140" height="140" src="assets/images/logo/logo.png">
-    <h1>PiliPlus 海外加速版</h1>
-    <p>基于 <a href="https://github.com/bggRGjQaUbCoE/PiliPlus">PiliPlus</a>，自动跟进上游更新。</p>
-</div>
+# PiliPlus Duo + BTR
 
-## 和原版的区别
+这是为 iPhone Duo 适配的哔哩哔哩第三方客户端。你可以刷推荐和动态、看视频和直播、发弹幕。这个版本把 ShionjiArt 的折叠屏布局和 lemonteaau 的「B 站线程撕裂者」放进了同一个 App，合上手机单手刷视频，展开后继续看，海外点播也可以用多线程加载。
 
-- **多线程加速**：视频拆成小块，从多个 CDN 节点同时下载。默认开启，番剧和电影也支持，直播不加速。移植自 [B站线程撕裂者](https://github.com/MrTangLuyao/Bilibili-thread-ripper)，选项在「设置 → 音视频设置」，实现细节见 [docs/thread-ripper.md](docs/thread-ripper.md)。
-- **空降助手可用**：原来的服务器 bsbsb.top 已经关停，默认改用 [BilibiliSponsorBlock 社区](https://github.com/BilibiliSponsorBlock)维护的服务器，主域名连不上时自动换备用域名。它能跳过视频里的广告、片头片尾等片段，需要在「设置 → 其它设置」里打开。
+## 在 iPhone Duo 上看视频
 
-其余功能与原版相同，见[原版介绍](https://github.com/bggRGjQaUbCoE/PiliPlus#readme)。
+- **随开合切换布局。** 合上时，导航和返回按钮可以放进竖向状态栏；展开后，动态流切换为双列，视频页用更宽的区域显示相关内容。开合或旋转时会保留当前页面。
+- **轻点画面看时间。** 非全屏播放时，如果系统状态栏已隐藏，轻点画面就能看到当前时间。时间随播放控件一起收起。可在「设置 → 播放器设置 → 非全屏轻触显示」中选择同时显示电量或关闭时钟。
+- **HDR 和杜比视界。** 默认使用 iOS 系统播放器显示 HDR 和杜比视界，支持画中画和 AirPlay。普通点播默认使用内置 mpv 播放器。
 
-## 下载
+## B 站线程撕裂者
 
-到 [Releases](../../releases/latest) 下载：
+内置播放器可以把点播视频拆成多个片段，同时从可用的 B 站 CDN 节点下载，改善海外或高延迟网络下的缓冲。在「设置 → 音视频设置 → 线程撕裂者」中，可以选择节点、调整并发数，也可以让 App 自动调整。普通视频和符合条件的番剧都支持加速。
 
-| 设备 | 文件 |
-| --- | --- |
-| 安卓 | `app-arm64-v8a-release.apk`（老设备用 `armeabi-v7a`，模拟器用 `x86_64`） |
-| iPhone、iPad | `PiliPlus-custom-ios-unsigned.ipa` |
-| Windows | `…-windows-x64-setup.exe`（安装版）或 `…-portable.zip`（免安装） |
-| macOS | `PiliPlus-custom-macos.dmg` |
-| Linux | `.deb`、`.rpm`、`.AppImage` 或 `.tar.gz` |
+想确认某个视频有没有用上加速，可以打开「播放信息」。mpv 会显示已完成的 Range 请求数和峰值并发；使用系统播放器看 HDR 或杜比视界时，视频走直连。
 
-- **安卓**：可以和原版同时安装，数据互不相通。
-- **iPhone、iPad**：安装包未签名，需要用 [SideStore](https://sidestore.io) 或 [AltStore](https://altstore.io) 等工具自签安装。
-- **macOS**：第一次打开会被系统拦下，到「系统设置 → 隐私与安全性」点「仍要打开」。
+## 安装
 
-## 致谢
+**通过 SideStore 订阅更新**　在 iPhone 上打开安装页，点「添加到 SideStore」，然后选择 **PiliPlus Duo + BTR** 安装。也可以在 Sources（来源）中粘贴下方地址。[打开安装页](https://wangziyannb.github.io/PiliPlus-Duo-BTR/)
 
-- [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus)：本项目的上游。它源自 [PiliPalaX](https://github.com/orz12/PiliPalaX) 和 [pilipala](https://github.com/guozhigq/pilipala)。
-- [Bilibili-thread-ripper](https://github.com/MrTangLuyao/Bilibili-thread-ripper)：多线程下载的来源（[MIT 许可](docs/licenses/bilibili-thread-ripper.txt)）。
-- [BilibiliSponsorBlock](https://github.com/BilibiliSponsorBlock)：空降助手的社区[服务器](https://github.com/BilibiliSponsorBlock/server)和[浏览器插件](https://github.com/BilibiliSponsorBlock/plugin)，片段由用户共同标注。
-- [SponsorBlock](https://github.com/ajayyy/SponsorBlock)：空降助手的原型，YouTube 上的同类项目。
+```text
+https://wangziyannb.github.io/PiliPlus-Duo-BTR/altstore.json
+```
 
-## 许可
+**手动安装 IPA**　在 iPhone 上下载最新版本的 `.ipa` 到「文件」，打开 SideStore，在 My Apps 点右上角的 `+`，选择刚下载的文件。已经安装 lemonteaau 版的用户可以用同一 Apple ID 覆盖安装，沿用原有设置。[下载最新 IPA](https://github.com/wangziyannb/PiliPlus-Duo-BTR/releases/latest)
 
-[GPL-3.0](LICENSE)，与上游相同。仅供学习和测试，与哔哩哔哩官方无关。
+## 项目来源
+
+本项目基于 PiliPlus，保留两条分支的贡献。PiliPlus 采用 GPL-3.0，线程撕裂者下载核心沿用 MIT 许可。[PiliPlus 原版](https://github.com/bggRGjQaUbCoE/PiliPlus) · [ShionjiArt 的 Duo 适配](https://github.com/ShionjiArt/PiliPlus) · [lemonteaau 的 BTR 集成](https://github.com/lemonteaau/PiliPlus) · [BTR 许可](docs/licenses/bilibili-thread-ripper.txt)
