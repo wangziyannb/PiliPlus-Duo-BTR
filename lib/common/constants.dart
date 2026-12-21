@@ -1,9 +1,7 @@
 abstract final class Constants {
   static const appName = 'PiliPlus';
-  // 本维护版（iPhone Duo 适配）的仓库，原版是 bggRGjQaUbCoE/PiliPlus
-  static const sourceCodeUrl = 'https://github.com/ShionjiART/PiliPlus';
-
-  /// 本维护版的主线分支（main 只用来同步原版）
+  static const repository = 'wangziyannb/PiliPlus-Duo-BTR';
+  static const sourceCodeUrl = 'https://github.com/$repository';
   static const sourceCodeBranch = 'release';
 
   // 27eb53fc9058f8c3  移动端 Android

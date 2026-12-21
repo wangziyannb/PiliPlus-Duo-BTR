@@ -121,6 +121,31 @@ void main() {
       );
     });
 
+    test('custom node drops the old P2P port and upgrades HTTPS', () {
+      const fallback =
+          'http://upos-sz-mirrorcoso1.bilivideo.com:8443/upgcxcode/01/video.m4s'
+          '?os=mcdn&upsig=kept%2Bsignature';
+      VideoUtils.customCDNUrl = _node;
+      expect(
+        VideoUtils.getCdnUrl([fallback]),
+        'https://$_node/upgcxcode/01/video.m4s?os=mcdn&upsig=kept%2Bsignature',
+      );
+    });
+
+    test('disabled audio CDN bypasses explicit and stored nodes on P2P fallback', () {
+      const fallback =
+          'http://1.2.3.4:8443/upgcxcode/01/video.m4s?os=mcdn&upsig=kept%2Bsignature';
+      const other = 'cn-bj-cm-01-01.bilivideo.com';
+      VideoUtils.cdnService = CDNService.cos;
+      VideoUtils.customCDNUrl = _node;
+      VideoUtils.disableAudioCDN = true;
+      expect(
+        VideoUtils.getCdnUrl([fallback], customHost: other, isAudio: true),
+        'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/01/video.m4s'
+        '?os=mcdn&upsig=kept%2Bsignature',
+      );
+    });
+
     test('also applies with the base URL option', () {
       VideoUtils.cdnService = CDNService.baseUrl;
       VideoUtils.customCDNUrl = _node;
@@ -351,7 +376,7 @@ void main() {
     });
   });
 
-  group('without a custom node nothing changes', () {
+  group('without a custom node BTR routing is preserved', () {
     const urlSets = [
       [_cosov],
       [_akamai],
@@ -370,12 +395,13 @@ void main() {
       [_upos302],
       [_upos302, _mcdnTf],
       [_szbdyd],
+      ['http://xy1x2x3x4xy.mcdn.szbdyd.com:4483/video.m4s?os=szbdyd'],
       [_unknown],
       [_unknown, _mcdnTf],
       [_mcdnTf, _bcache],
     ];
 
-    test('URLs are byte-identical to the pre-PR logic', () {
+    test('URLs are byte-identical to the BTR routing logic', () {
       var checked = 0;
       for (final service in CDNService.values) {
         for (final disableAudio in [false, true]) {
@@ -422,7 +448,7 @@ final _mCdnTfRegex = RegExp(
   r'^https?://(?:(?:(?:\d{1,3}\.){3}\d{1,3}|[^/]+\.mcdn\.bilivideo\.(?:com|cn|net))(?:\:\d{1,5})?/v\d/resource)',
 );
 
-/// `VideoUtils.getCdnUrl` as it was on release before PR #74 (ca5780a8e).
+/// BTR routing without a user-specified CDN, including its P2P fallback fixes.
 String _legacyGetCdnUrl(
   Iterable<String> urls,
   CDNService defaultCDNService,
@@ -440,6 +466,10 @@ String _legacyGetCdnUrl(
     );
   }
 
+  final selectedCDNService = isAudio && disableAudioCDN
+      ? CDNService.backupUrl
+      : defaultCDNService;
+
   String? mcdnTf;
   String? mcdnUpgcxcode;
 
@@ -451,11 +481,10 @@ String _legacyGetCdnUrl(
       if (uri.queryParameters['os'] == 'mcdn') {
         mcdnUpgcxcode = url;
       } else {
-        if (defaultCDNService == CDNService.backupUrl ||
-            (isAudio && disableAudioCDN)) {
+        if (selectedCDNService == CDNService.backupUrl) {
           return url;
         }
-        return uri.replace(host: defaultCDNService.host).toString();
+        return uri.replace(host: selectedCDNService.host).toString();
       }
     }
 
@@ -472,7 +501,9 @@ String _legacyGetCdnUrl(
     if (url.contains('szbdyd.com')) {
       final uri = Uri.parse(url);
       final hostname =
-          uri.queryParameters['xy_usource'] ?? defaultCDNService.host;
+          uri.queryParameters['xy_usource'] ??
+          selectedCDNService.host ??
+          uri.host;
       return uri.replace(scheme: 'https', host: hostname, port: 443).toString();
     }
   }
@@ -485,9 +516,11 @@ String _legacyGetCdnUrl(
                 host: 'proxy-tf-all-ws.bilivideo.com',
                 queryParameters: {'url': mcdnTf},
               ).toString()
-      : Uri.parse(
-              mcdnUpgcxcode,
+      : Uri.parse(mcdnUpgcxcode)
+            .replace(
+              scheme: 'https',
+              host: selectedCDNService.host ?? CDNService.ali.host,
+              port: 443,
             )
-            .replace(host: defaultCDNService.host ?? CDNService.ali.host)
             .toString();
 }

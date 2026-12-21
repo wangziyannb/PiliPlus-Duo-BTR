@@ -1,4 +1,4 @@
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, File, Platform;
 
 import 'package:PiliPlus/build_config.dart';
 import 'package:PiliPlus/common/constants.dart';
@@ -13,9 +13,16 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 abstract final class Update {
+  static const _androidApkInstaller = MethodChannel(
+    'com.example.piliplus/apk_installer',
+  );
+
   // 检查更新
   static Future<void> checkUpdate([bool isAuto = true]) async {
     if (kDebugMode) return;
@@ -35,6 +42,8 @@ abstract final class Update {
         }
         return;
       }
+      // 同一上游版本可能有多个 Duo + BTR 包，只跳过用户选中的发布。
+      final skipKey = '${data['tag_name']}';
       final int latest =
           DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/ 1000;
       // 安装包先编译、后发布，Release 的创建时间总晚于编译时间。安装包文件名带
@@ -51,6 +60,9 @@ abstract final class Update {
         if (!isAuto) {
           SmartDialog.showToast('已是最新版本');
         }
+      } else if (isAuto &&
+          GStorage.setting.get(SettingBoxKey.skippedUpdateVersion) == skipKey) {
+        return;
       } else {
         SmartDialog.show(
           animationType: SmartAnimationType.centerFade_otherSlide,
@@ -69,7 +81,7 @@ abstract final class Update {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${data['tag_name']}',
+                        '${data['name'] ?? data['tag_name']}',
                         style: const TextStyle(fontSize: 20),
                       ),
                       const SizedBox(height: 8),
@@ -100,6 +112,20 @@ abstract final class Update {
                     ),
                   ),
                 TextButton(
+                  onPressed: () {
+                    SmartDialog.dismiss();
+                    GStorage.setting.put(
+                      SettingBoxKey.skippedUpdateVersion,
+                      skipKey,
+                    );
+                    SmartDialog.showToast('已跳过 $skipKey，有更新的版本时再提醒');
+                  },
+                  child: Text(
+                    '跳过此版本',
+                    style: TextStyle(color: colorScheme.outline),
+                  ),
+                ),
+                TextButton(
                   onPressed: SmartDialog.dismiss,
                   child: Text(
                     '取消',
@@ -114,7 +140,7 @@ abstract final class Update {
                   downloadBtn('deb', ext: 'deb'),
                   downloadBtn('targz', ext: 'tar.gz'),
                 ] else
-                  downloadBtn('Github'),
+                  downloadBtn(Platform.isAndroid ? '更新' : '下载'),
               ],
             );
           },
@@ -144,13 +170,18 @@ abstract final class Update {
     // iOS 的附件里还有同名的 .ipa.sha256 校验文件，只认 IPA
     if (Platform.isIOS) ext ??= '.ipa';
     try {
-      void download(String plat) {
+      Future<void> download(String plat) async {
         if (data['assets'].isNotEmpty) {
           for (Map<String, dynamic> i in data['assets']) {
             final String name = i['name'];
             if (name.contains(plat) &&
                 (ext == null || ext.isEmpty ? true : name.endsWith(ext))) {
-              PageUtils.launchURL(i['browser_download_url']);
+              final url = i['browser_download_url'] as String;
+              if (Platform.isAndroid && name.toLowerCase().endsWith('.apk')) {
+                await _downloadAndInstallAndroidApk(url);
+              } else {
+                await PageUtils.launchURL(url);
+              }
               return;
             }
           }
@@ -162,13 +193,46 @@ abstract final class Update {
         // 获取设备信息
         AndroidDeviceInfo androidInfo = await DeviceInfoPlugin().androidInfo;
         // [arm64-v8a]
-        download(androidInfo.supportedAbis.first);
+        await download(androidInfo.supportedAbis.first);
       } else {
-        download(Platform.operatingSystem);
+        await download(Platform.operatingSystem);
       }
     } catch (e) {
       if (kDebugMode) debugPrint('download error: $e');
       PageUtils.launchURL('${Constants.sourceCodeUrl}/releases/latest');
+    }
+  }
+
+  static Future<void> _downloadAndInstallAndroidApk(String url) async {
+    File? apkFile;
+    try {
+      final tempDirectory = await getTemporaryDirectory();
+      final updateDirectory = Directory(
+        p.join(tempDirectory.path, 'apk_updates'),
+      );
+      if (await updateDirectory.exists()) {
+        await updateDirectory.delete(recursive: true);
+      }
+      await updateDirectory.create(recursive: true);
+      apkFile = File(p.join(updateDirectory.path, 'update.apk'));
+
+      SmartDialog.showLoading(msg: '正在下载更新');
+      await Request.dio.download(url, apkFile.path, deleteOnError: true);
+      if (await apkFile.length() < 4) {
+        throw const FormatException('下载的 APK 文件无效');
+      }
+
+      SmartDialog.dismiss();
+      await _androidApkInstaller.invokeMethod<void>('installApk', {
+        'path': apkFile.path,
+      });
+    } catch (e) {
+      SmartDialog.dismiss();
+      if (apkFile != null && await apkFile.exists()) {
+        await apkFile.delete();
+      }
+      if (kDebugMode) debugPrint('APK update failed: $e');
+      SmartDialog.showToast('APK 下载或安装失败');
     }
   }
 }

@@ -1,6 +1,12 @@
 // ignore_for_file: constant_identifier_names
 
 abstract final class SettingBoxKey {
+  static const threadRipperEnabled = 'threadRipperEnabled';
+  static const threadRipperEpisodeEnabled = 'threadRipperEpisodeEnabled';
+  static const threadRipperOverseas = 'threadRipperOverseas';
+  static const threadRipperConcurrency = 'threadRipperConcurrency';
+  static const threadRipperAutoConcurrency = 'threadRipperAutoConcurrency';
+  static const threadRipperCustomHosts = 'threadRipperCustomHosts';
   static const String btmProgressBehavior = 'btmProgressBehavior',
       defaultVideoQa = 'defaultVideoQa',
       defaultVideoQaCellular = 'defaultVideoQaCellular',
@@ -62,6 +68,7 @@ abstract final class SettingBoxKey {
       banWordForRecommend = 'banWordForRecommend',
       applyFilterToRelatedVideos = 'applyFilterToRelatedVideos',
       autoUpdate = 'autoUpdate',
+      skippedUpdateVersion = 'skippedUpdateVersion',
       maxCacheSize = 'maxCacheSize',
       defaultShowComment = 'defaultShowComment',
       replySortType = 'replySortType',
@@ -211,7 +218,8 @@ abstract final class SettingBoxKey {
       blockUserID = 'blockUserID',
       blockToast = 'blockToast',
       blockServer = 'blockServer',
-      blockTrack = 'blockTrack';
+      blockTrack = 'blockTrack',
+      blockMirrorFallback = 'blockMirrorFallback';
 
   static const String enableShowDanmaku = 'enableShowDanmaku',
       enableShowLiveDanmaku = 'enableShowLiveDanmaku',
@@ -274,7 +282,9 @@ abstract final class LocalCacheKey {
       timeStamp = 'timeStamp',
       cdnNodeList = 'cdnNodeList',
       cdnNodeListTime = 'cdnNodeListTime',
-      cdnNodeRegion = 'cdnNodeRegion';
+      cdnNodeRegion = 'cdnNodeRegion',
+      blockMirrors = 'blockMirrors',
+      blockMirrorsTime = 'blockMirrorsTime';
 }
 
 abstract final class VideoBoxKey {

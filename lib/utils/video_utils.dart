@@ -279,6 +279,10 @@ abstract final class VideoUtils {
       );
     }
 
+    final selectedCDNService = audioKeepsOrigin
+        ? CDNService.backupUrl
+        : defaultCDNService;
+
     String? mcdnTf;
     String? mcdnUpgcxcode;
     // 有自定义节点时跳过的 Akamai 签名地址；没有别的可换时原样用它
@@ -300,10 +304,10 @@ abstract final class VideoUtils {
           if (host != null) {
             return uri.replace(host: host).toString();
           }
-          if (defaultCDNService == CDNService.backupUrl || audioKeepsOrigin) {
+          if (selectedCDNService == CDNService.backupUrl) {
             return url;
           }
-          return uri.replace(host: defaultCDNService.host).toString();
+          return uri.replace(host: selectedCDNService.host).toString();
         }
       }
 
@@ -322,7 +326,10 @@ abstract final class VideoUtils {
       if (url.contains('szbdyd.com')) {
         final uri = Uri.parse(url);
         final hostname =
-            uri.queryParameters['xy_usource'] ?? host ?? defaultCDNService.host;
+            uri.queryParameters['xy_usource'] ??
+            host ??
+            selectedCDNService.host ??
+            uri.host;
         return uri
             .replace(scheme: 'https', host: hostname, port: 443)
             .toString();
@@ -337,11 +344,15 @@ abstract final class VideoUtils {
       final uri = Uri.parse(mcdnUpgcxcode);
       if (host == null) {
         return uri
-            .replace(host: defaultCDNService.host ?? CDNService.ali.host)
+            .replace(
+              scheme: 'https',
+              host: selectedCDNService.host ?? CDNService.ali.host,
+              port: 443,
+            )
             .toString();
       }
       if (_isReplaceableMediaHost(uri.host)) {
-        return uri.replace(host: host).toString();
+        return uri.replace(scheme: 'https', host: host, port: 443).toString();
       }
       if (akamaiSigned == null) {
         // 节点用不上（IP、mcdn 等地址）：按没设节点时的规则选，不能把别家签名的

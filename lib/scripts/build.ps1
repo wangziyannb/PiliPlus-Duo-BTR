@@ -12,10 +12,13 @@ try {
     $updatedContent = foreach ($line in (Get-Content -Path 'pubspec.yaml' -Encoding UTF8)) {
         if ($line -match '^\s*version:\s*([\d\.]+)') {
             $versionName = $matches[1]
-            if ($Arg -eq 'android') {
-                $versionName += '-' + $commitHash.Substring(0, 9)
+            $bundleVersion = $versionName
+            if ($Arg -eq 'iOS') {
+                # SideStore compares stable releases by major.minor.patch.
+                $upstreamVersion = [version]$versionName
+                $bundleVersion = "$($upstreamVersion.Major).$($upstreamVersion.Minor).$versionCode"
             }
-            "version: $versionName+$versionCode"
+            "version: $bundleVersion+$versionCode"
         }
         else {
             $line
@@ -29,9 +32,10 @@ try {
     $updatedContent | Set-Content -Path 'pubspec.yaml' -Encoding UTF8
 
     $buildTime = [int]([DateTimeOffset]::Now.ToUnixTimeSeconds())
+    $customVersionName = "$versionName.duo-btr"
 
     $data = @{
-        'pili.name' = $versionName
+        'pili.name' = $customVersionName
         'pili.code' = $versionCode
         'pili.hash' = $commitHash
         'pili.time' = $buildTime
@@ -39,7 +43,9 @@ try {
 
     $data | ConvertTo-Json -Compress | Out-File 'pili_release.json' -Encoding UTF8
 
-    Add-Content -Path $env:GITHUB_ENV -Value "version=$versionName+$versionCode"
+    if ($env:GITHUB_ENV) {
+        Add-Content -Path $env:GITHUB_ENV -Value "version=$customVersionName+$versionCode"
+    }
 }
 catch {
     Write-Error "Prebuild Error: $($_.Exception.Message)"

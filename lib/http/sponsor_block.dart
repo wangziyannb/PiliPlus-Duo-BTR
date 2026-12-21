@@ -1,18 +1,21 @@
-import 'dart:convert' show jsonEncode;
+import 'dart:convert' show jsonEncode, utf8;
 
 import 'package:PiliPlus/build_config.dart';
 import 'package:PiliPlus/common/constants.dart';
+import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/sponsor_block_api.dart';
+import 'package:PiliPlus/http/sponsor_block_mirror.dart';
 import 'package:PiliPlus/models/common/sponsor_block/post_segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/models_new/sponsor_block/user_info.dart';
 import 'package:PiliPlus/utils/accounts/account.dart' show NoAccount;
 import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 
 /// https://github.com/hanydd/BilibiliSponsorBlock/wiki/API
 abstract final class SponsorBlock {
@@ -53,40 +56,157 @@ abstract final class SponsorBlock {
     return Error(statusMessage, code: res.statusCode);
   }
 
-  static String _api(String api) => '$_blockServer/api/$api';
+  static String _api(String server, String api) => '$server/api/$api';
 
   static Future<Response> _get(
     String api, {
     Map<String, dynamic>? queryParameters,
-  }) => Request().get(
-    _api(api),
-    queryParameters: queryParameters,
-    options: _options,
+  }) => _request(
+    (server) => Request().get(
+      _api(server, api),
+      queryParameters: queryParameters,
+      options: _options,
+    ),
   );
 
   static Future<Response> _post(
     String api, {
     Object? data,
     Map<String, dynamic>? queryParameters,
-  }) => Request().post(
-    _api(api),
-    data: data,
-    queryParameters: queryParameters,
-    options: _options,
+  }) => _request(
+    (server) => Request().post(
+      _api(server, api),
+      data: data,
+      queryParameters: queryParameters,
+      options: _options,
+    ),
   );
 
+  /// 上一次连通的官方地址，只存在内存里，下次启动从用户设置的地址开始
+  static String? _workingServer;
+
+  /// 本次请求依次尝试的地址。自定义服务器只试它自己；官方地址先试上一次连通的，
+  /// 再试另一个。
+  static List<String> get _servers {
+    final server = _blockServer;
+    if (!HttpString.sponsorBlockOfficialUrls.contains(server)) {
+      return [server];
+    }
+    final first = _workingServer ?? server;
+    return [
+      first,
+      ...HttpString.sponsorBlockOfficialUrls.where((e) => e != first),
+    ];
+  }
+
+  /// 连接失败（statusCode -1）或者网关、Cloudflare 报的 5xx，说明这个地址
+  /// 暂时连不上，换备用地址再试；其他状态码是服务器自己的回答，直接返回。
+  static bool _unreachable(Response res) => switch (res.statusCode) {
+    -1 || 502 || 503 || 504 => true,
+    final int code => code >= 520 && code <= 530,
+    null => true,
+  };
+
+  /// 只发给用户设置的服务器（官方地址时含另一个官方域名），从不发给镜像。
+  /// 提交、投票、跳过统计、用户信息都带着私有用户 ID，只走这里。
+  static Future<Response> _request(
+    Future<Response> Function(String server) send,
+  ) async {
+    final servers = _servers;
+    late Response res;
+    for (final server in servers) {
+      res = await send(server);
+      if (!_unreachable(res)) {
+        if (servers.length > 1) _workingServer = server;
+        break;
+      }
+    }
+    return res;
+  }
+
+  /// 官方地址都连不上之后，这段时间里查片段先问镜像，
+  /// 免得每个视频都要先等官方地址超时
+  static const _officialDownCooldown = Duration(minutes: 5);
+  static DateTime? _officialDownAt;
+
+  @visibleForTesting
+  static void resetState() {
+    _workingServer = null;
+    _officialDownAt = null;
+    SponsorBlockMirrors.reset();
+  }
+
+  /// 只有用的是官方服务器时才会退到社区镜像；自定义服务器连不上就是连不上
+  static bool get _mirrorFallback =>
+      Pref.blockMirrorFallback &&
+      HttpString.sponsorBlockOfficialUrls.contains(_blockServer);
+
+  /// 镜像的回答：有片段（200 + 列表）或者明确没有（404）才算数
+  static bool _isSegmentsAnswer(Response res) =>
+      (res.statusCode == 200 && res.data is List) || res.statusCode == 404;
+
+  /// 用哈希前缀接口查片段：只发视频号 SHA-256 的前 4 位，服务器返回这个前缀下
+  /// 所有视频的片段，再在本地挑出这个视频、这个分 P 的，服务器（和镜像）因此
+  /// 不知道具体在看哪个视频。官方地址都连不上时，改从社区镜像读
+  /// （见 [SponsorBlockMirrors]）。
   static Future<LoadingState<List<SegmentItemModel>>> getSkipSegments({
     required String bvid,
     required int cid,
   }) async {
-    final res = await _get(
-      SponsorBlockApi.skipSegments,
-      queryParameters: {'videoID': bvid, 'cid': cid},
-    );
+    final prefix = sha256.convert(utf8.encode(bvid)).toString().substring(0, 4);
+    final path = '${SponsorBlockApi.skipSegments}/$prefix';
+    final mirrorFallback = _mirrorFallback;
 
+    final officialDown =
+        mirrorFallback &&
+        _officialDownAt != null &&
+        DateTime.now().difference(_officialDownAt!) < _officialDownCooldown;
+    if (officialDown) {
+      if (await SponsorBlockMirrors.get(path, _options, _isSegmentsAnswer)
+          case final res?) {
+        return _segments(res, bvid: bvid, cid: cid);
+      }
+    }
+
+    final res = await _get(path);
+    if (!_unreachable(res)) {
+      _officialDownAt = null;
+      return _segments(res, bvid: bvid, cid: cid);
+    }
+    if (mirrorFallback && !officialDown) {
+      _officialDownAt = DateTime.now();
+      if (await SponsorBlockMirrors.get(path, _options, _isSegmentsAnswer)
+          case final mirrorRes?) {
+        return _segments(mirrorRes, bvid: bvid, cid: cid);
+      }
+    }
+    return _getErrMsg(res);
+  }
+
+  /// 从哈希前缀接口的回答里挑出 [bvid] 的、分 P 是 [cid] 的片段
+  static LoadingState<List<SegmentItemModel>> _segments(
+    Response res, {
+    required String bvid,
+    required int cid,
+  }) {
     if (res.statusCode == 200) {
-      if (res.data case final List list) {
-        return Success(list.map((i) => SegmentItemModel.fromJson(i)).toList());
+      if (res.data case final List videos) {
+        final cidStr = cid.toString();
+        final list = [
+          for (final video in videos)
+            if (video
+                case {
+                  'videoID': final String videoID,
+                  'segments': final List segments,
+                }
+                when videoID == bvid)
+              for (final segment in segments)
+                if (segment case final Map<String, dynamic> s
+                    when s['cid'] == cidStr)
+                  SegmentItemModel.fromJson(s),
+        ];
+        // 和按视频号查一样：这个分 P 没有片段就是 404
+        return list.isEmpty ? const Error('未找到数据', code: 404) : Success(list);
       }
     }
     return _getErrMsg(res);

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:PiliPlus/common/widgets/gesture/horizontal_drag_gesture_recognizer.dart'
     show deviceTouchSlop;
 import 'package:PiliPlus/common/widgets/pair.dart';
+import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/http/sponsor_block_api.dart';
 import 'package:PiliPlus/models/common/bar_hide_type.dart';
 import 'package:PiliPlus/models/common/dynamic/dynamic_badge_mode.dart';
@@ -16,6 +17,7 @@ import 'package:PiliPlus/models/common/msg/msg_unread_type.dart';
 import 'package:PiliPlus/models/common/nav_bar_config.dart';
 import 'package:PiliPlus/models/common/rcmd_source.dart';
 import 'package:PiliPlus/models/common/reply/reply_sort_type.dart';
+import 'package:PiliPlus/models/common/sponsor_block/default_skip_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models/common/super_chat_type.dart';
@@ -120,7 +122,7 @@ abstract final class Pref {
     final list = _setting.get(SettingBoxKey.blockSettings) as List?;
     if (list == null || list.length > SegmentType.values.length) {
       return SegmentType.values
-          .map((i) => Pair(first: i, second: SkipType.skipOnce))
+          .map((i) => Pair(first: i, second: i.defaultSkipType))
           .toList();
     }
     return SegmentType.values
@@ -129,7 +131,7 @@ abstract final class Pref {
             first: item,
             second: item.index < list.length
                 ? .values[list[item.index]]
-                : .skipOnce,
+                : item.defaultSkipType,
           ),
         )
         .toList();
@@ -291,6 +293,40 @@ abstract final class Pref {
     return value is String && value.isNotEmpty ? value : null;
   }
 
+  static bool get threadRipperEnabled =>
+      _setting.get(SettingBoxKey.threadRipperEnabled, defaultValue: true);
+  // 剧集加速 (upstream 2026.10.8.1): on unless switched off.
+  static bool get threadRipperEpisodeEnabled => _setting.get(
+    SettingBoxKey.threadRipperEpisodeEnabled,
+    defaultValue: true,
+  );
+  // Mainland nodes by default, as upstream. The switch picks the CDN pool,
+  // not where the viewer is: upstream recommends mainland nodes for viewers
+  // abroad too, because overseas edges don't cache cold videos and the
+  // multi-thread download makes up for the long route. Overseas nodes are
+  // only for viewers whose route to mainland is poor. Automatic thread count
+  // as upstream.
+  static bool get threadRipperOverseas =>
+      _setting.get(SettingBoxKey.threadRipperOverseas, defaultValue: false);
+  static bool get threadRipperAutoConcurrency => _setting.get(
+    SettingBoxKey.threadRipperAutoConcurrency,
+    defaultValue: true,
+  );
+  static List<String> get threadRipperCustomHosts => List<String>.from(
+    _setting.get(
+      SettingBoxKey.threadRipperCustomHosts,
+      defaultValue: <String>[],
+    ),
+  );
+  static const threadRipperConcurrencyValues = [4, 8, 16, 32, 64, 128];
+  static int get threadRipperConcurrency {
+    final value = _setting.get(
+      SettingBoxKey.threadRipperConcurrency,
+      defaultValue: 8,
+    );
+    return threadRipperConcurrencyValues.contains(value) ? value as int : 8;
+  }
+
   static String get banWordForRecommend =>
       _setting.get(SettingBoxKey.banWordForRecommend, defaultValue: '');
 
@@ -354,13 +390,37 @@ abstract final class Pref {
   static bool get blockToast =>
       _setting.get(SettingBoxKey.blockToast, defaultValue: true);
 
-  static String get blockServer => _setting.get(
-    SettingBoxKey.blockServer,
-    defaultValue: SponsorBlockApi.server,
-  );
+  /// 整理用户填的空降助手地址：去掉首尾空白和末尾的 /（会让请求变成
+  /// //api/...，服务器返回 404），没写协议时补上 https://
+  static String normalizeBlockServer(String server) {
+    server = server.trim();
+    while (server.endsWith('/')) {
+      server = server.substring(0, server.length - 1);
+    }
+    if (server.isNotEmpty && !server.contains('://')) {
+      server = 'https://$server';
+    }
+    return server;
+  }
+
+  static String get blockServer {
+    final server = normalizeBlockServer(
+      _setting.get(
+        SettingBoxKey.blockServer,
+        defaultValue: SponsorBlockApi.server,
+      ),
+    );
+    if (server.isEmpty || server == HttpString.deadSponsorBlockBaseUrl) {
+      return SponsorBlockApi.server;
+    }
+    return server;
+  }
 
   static bool get blockTrack =>
       _setting.get(SettingBoxKey.blockTrack, defaultValue: !kDebugMode);
+
+  static bool get blockMirrorFallback =>
+      _setting.get(SettingBoxKey.blockMirrorFallback, defaultValue: true);
 
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);

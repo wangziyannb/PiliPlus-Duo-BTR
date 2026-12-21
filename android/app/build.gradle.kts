@@ -28,7 +28,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.piliplus"
+        applicationId = "com.lemontea.piliplus"
         minSdk = flutter.minSdkVersion
         targetSdk = 37
         versionCode = flutter.versionCode
@@ -65,6 +65,7 @@ android {
             signingConfig = config ?: signingConfigs["debug"]
         }
         release {
+            versionNameSuffix = ".lemontea"
             if (project.hasProperty("dev")) {
                 applicationIdSuffix = ".dev"
                 resValue(

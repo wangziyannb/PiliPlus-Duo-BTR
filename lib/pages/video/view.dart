@@ -204,6 +204,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     if (isResume) {
       // 回到前台时重新确认竖状态栏已隐藏
       if (_isOnTop) _updateVerticalBar();
+      ctr.onAppResumed();
       if (!ctr.showDanmaku) {
         introController.startTimer();
         ctr.showDanmaku = true;
