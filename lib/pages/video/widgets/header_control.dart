@@ -1,14 +1,12 @@
-import 'dart:async' show Timer;
 import 'dart:convert' show utf8;
 import 'dart:io' show Platform;
 import 'dart:typed_data' show Uint8List;
 
 import 'package:PiliPlus/common/widgets/button/icon_button.dart';
-import 'package:PiliPlus/common/widgets/custom_icon.dart';
 import 'package:PiliPlus/common/widgets/dialog/report.dart';
 import 'package:PiliPlus/common/widgets/dialog/simple_dialog_option.dart';
+import 'package:PiliPlus/common/widgets/icon/custom_icons.dart';
 import 'package:PiliPlus/common/widgets/marquee.dart';
-import 'package:PiliPlus/common/widgets/player_bar.dart';
 import 'package:PiliPlus/http/danmaku.dart';
 import 'package:PiliPlus/http/danmaku_block.dart';
 import 'package:PiliPlus/http/live.dart';
@@ -16,7 +14,6 @@ import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/super_resolution_type.dart';
 import 'package:PiliPlus/models/common/video/base_quality.dart';
-import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart';
@@ -24,19 +21,20 @@ import 'package:PiliPlus/pages/common/common_intro_controller.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/setting/models/play_settings.dart'
     show showPlayerVolumeDialog;
+import 'package:PiliPlus/pages/setting/widgets/cdn_select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/popup_item.dart';
-import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/local/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/widgets/action_item.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/widgets/menu_row.dart';
+import 'package:PiliPlus/pages/video/widgets/header_layout.dart';
 import 'package:PiliPlus/pages/video/widgets/header_mixin.dart';
+import 'package:PiliPlus/pages/video/widgets/time_battery_mixin.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/system_player.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
-import 'package:PiliPlus/plugin/pl_player/models/inline_clock_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/services/shutdown_timer_service.dart'
     show shutdownTimerService, ShutdownPanel;
@@ -55,159 +53,19 @@ import 'package:PiliPlus/utils/storage_utils.dart';
 import 'package:PiliPlus/utils/subtitle_utils.dart';
 import 'package:PiliPlus/utils/utils.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
-import 'package:battery_plus/battery_plus.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:collection/collection.dart';
-import 'package:easy_debounce/easy_throttle.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
-import 'package:hive_ce/hive.dart';
-import 'package:intl/intl.dart' show DateFormat;
 import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
 import 'package:material_ui/material_ui.dart' hide showBottomSheet;
 import 'package:media_kit/media_kit.dart' show NativePlayer;
 
-mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
-  PlPlayerController get plPlayerController;
-  late final titleKey = GlobalKey();
-  ContextSingleTicker? provider;
-  ContextSingleTicker get effectiveProvider => provider ??= ContextSingleTicker(
-    context,
-    autoStart: () =>
-        plPlayerController.showControls.value &&
-        !plPlayerController.controlsLock.value,
-  );
-
-  bool get isPortrait;
-  bool get isFullScreen;
-  bool get horizontalScreen;
-
-  Timer? _clock;
-  final _now = DateTime.now().obs;
-
-  static final _format = DateFormat('HH:mm');
-  static final _format12 = DateFormat('h:mm a', 'en_US');
-
-  @override
-  void dispose() {
-    stopClock();
-    EasyThrottle.cancel('getBatteryLevel$hashCode');
-    super.dispose();
-  }
-
-  void startClock() {
-    if (!_showCurrTime) return;
-    _clock?.cancel();
-    final now = DateTime.now();
-    _now.value = now;
-    final elapsed = Duration(
-      seconds: now.second,
-      milliseconds: now.millisecond,
-      microseconds: now.microsecond,
-    );
-    _clock = Timer(const Duration(minutes: 1) - elapsed, startClock);
-  }
-
-  void stopClock() {
-    _clock?.cancel();
-    _clock = null;
-  }
-
-  bool _showCurrTime = false;
-  InlineClockMode? _inlineMode;
-
-  void showCurrTimeIfNeeded(bool isFullScreen, {InlineClockMode? inlineMode}) {
-    final previous = _inlineMode;
-    _inlineMode = isFullScreen ? null : inlineMode;
-    _showCurrTime = _inlineMode == null
-        ? !isPortrait && (isFullScreen || !horizontalScreen)
-        : _inlineMode != .off;
-    if (!_showCurrTime ||
-        !plPlayerController.showControls.rawValue ||
-        plPlayerController.controlsLock.rawValue) {
-      stopClock();
-    } else if (_clock == null || previous != _inlineMode) {
-      // 开合、旋转或退出全屏时，控制栏可能已经可见，没有新的点击事件。
-      startClock();
-      getBatteryLevelIfNeeded();
-    }
-  }
-
-  late final _battery = Battery();
-  late final RxnInt _batteryLevel = RxnInt();
-  bool get _showBatteryLevel => _inlineMode == null
-      ? Pref.showBatteryLevel
-      : _inlineMode == .timeAndBattery;
-  void getBatteryLevelIfNeeded() {
-    if (!_showCurrTime || !_showBatteryLevel) return;
-    EasyThrottle.throttle(
-      'getBatteryLevel$hashCode',
-      const Duration(seconds: 30),
-      () async {
-        try {
-          final level = await _battery.batteryLevel;
-          if (mounted && level >= 0 && level <= 100) {
-            _batteryLevel.value = level;
-          }
-        } catch (_) {}
-      },
-    );
-  }
-
-  List<Widget>? get timeBatteryWidgets {
-    if (_showCurrTime) {
-      final compact = _inlineMode != null;
-      final format = compact && !MediaQuery.alwaysUse24HourFormatOf(context)
-          ? _format12
-          : _format;
-      final style = compact
-          ? const TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-              color: Colors.white,
-              shadows: [Shadow(color: Colors.black54, blurRadius: 2)],
-            )
-          : const TextStyle(color: Colors.white, fontSize: 13);
-      return [
-        if (_showBatteryLevel)
-          Obx(() {
-            final batteryLevel = _batteryLevel.value;
-            if (batteryLevel == null) {
-              return const SizedBox.shrink();
-            }
-            return Padding(
-              padding: EdgeInsets.only(right: compact ? 4 : 10),
-              child: Text(
-                '$batteryLevel%',
-                style: style,
-              ),
-            );
-          }),
-        Obx(
-          () {
-            final time = format.format(_now.value);
-            return Text(
-              time,
-              semanticsLabel: '当前时间 $time',
-              maxLines: 1,
-              style: style.copyWith(
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            );
-          },
-        ),
-      ];
-    }
-    return null;
-  }
-}
-
 class HeaderControl extends StatefulWidget {
   const HeaderControl({
-    required this.isPortrait,
     required this.hidesSystemClock,
     required this.controller,
     required this.videoDetailCtr,
@@ -215,7 +73,6 @@ class HeaderControl extends StatefulWidget {
     super.key,
   });
 
-  final bool isPortrait;
   final bool hidesSystemClock;
   final PlPlayerController controller;
   final VideoDetailController videoDetailCtr;
@@ -261,7 +118,10 @@ class HeaderControl extends StatefulWidget {
   }
 
   static Future<bool> deleteDanmaku(int id, int cid) async {
-    final res = await DanmakuHttp.danmakuRecall(cid: cid, id: id);
+    final res = await DanmakuHttp.danmakuRecall(
+      cid: cid,
+      id: id,
+    );
     if (res.isSuccess) {
       SmartDialog.showToast('删除成功');
       return true;
@@ -352,34 +212,36 @@ class HeaderControl extends StatefulWidget {
 }
 
 class HeaderControlState extends State<HeaderControl>
-    with HeaderMixin, TimeBatteryMixin {
+    with HeaderMixin, TimeBatteryMixin, ToolbarAnimMixin {
   @override
-  late final PlPlayerController plPlayerController = widget.controller;
-  late final VideoDetailController videoDetailCtr = widget.videoDetailCtr;
-  late final PlayUrlModel videoInfo = videoDetailCtr.data;
-  static const TextStyle subTitleStyle = TextStyle(fontSize: 12);
-  static const TextStyle titleStyle = TextStyle(fontSize: 14);
+  late final plPlayerController = widget.controller;
+  late final videoDetailCtr = widget.videoDetailCtr;
+  @override
+  AnimationController get toolbarAnimCtr => videoDetailCtr.toolbarAnimCtr;
+  late final CommonIntroController introController;
 
-  String get heroTag => widget.heroTag;
-  late final UgcIntroController ugcIntroController;
-  late final PgcIntroController pgcIntroController;
-  late final LocalIntroController localIntroController;
-  late CommonIntroController introController = isFileSource
-      ? localIntroController
-      : videoDetailCtr.isUgc
-      ? ugcIntroController
-      : pgcIntroController;
+  late final videoInfo = videoDetailCtr.data;
+  static const subTitleStyle = TextStyle(fontSize: 12);
+  static const titleStyle = TextStyle(fontSize: 14);
 
   @override
-  bool get isPortrait => widget.isPortrait;
+  late bool isPortrait;
   @override
   bool get horizontalScreen => videoDetailCtr.horizontalScreen;
 
-  Box setting = GStorage.setting;
+  late final setting = GStorage.setting;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    isPortrait = MediaQuery.isPortraitOf(context);
+  }
 
   @override
   void initState() {
     super.initState();
+    videoDetailCtr.onShowSettingSheet = showSettingSheet;
+    final heroTag = widget.heroTag;
     if (isFileSource) {
       introController = Get.find<LocalIntroController>(tag: heroTag);
     } else if (videoDetailCtr.isUgc) {
@@ -391,414 +253,440 @@ class HeaderControlState extends State<HeaderControl>
 
   /// 设置面板
   void showSettingSheet() {
-    showBottomSheet((context, setState) {
-      final theme = Theme.of(context);
+    showBottomSheet_(
+      (context, setState) {
+        final theme = Theme.of(context);
 
-      return Padding(
-        padding: const EdgeInsets.all(12),
-        child: Material(
-          clipBehavior: Clip.hardEdge,
-          color: theme.colorScheme.surface,
-          borderRadius: const BorderRadius.all(Radius.circular(12)),
-          child: ListView(
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            children: [
-              ListTile(
-                dense: true,
-                onTap: () {
-                  Get.back();
-                  introController.viewLater();
-                },
-                leading: const Icon(Icons.watch_later_outlined, size: 20),
-                title: const Text('添加至「稍后再看」', style: titleStyle),
-              ),
-              if (videoDetailCtr.epId == null)
+        return Padding(
+          padding: const EdgeInsets.all(12),
+          child: Material(
+            clipBehavior: Clip.hardEdge,
+            color: theme.colorScheme.surface,
+            borderRadius: const BorderRadius.all(Radius.circular(12)),
+            child: ListView(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              children: [
                 ListTile(
                   dense: true,
                   onTap: () {
                     Get.back();
-                    videoDetailCtr.showNoteList(context);
+                    introController.viewLater();
                   },
-                  leading: const Icon(Icons.note_alt_outlined, size: 20),
-                  title: const Text('查看笔记', style: titleStyle),
+                  leading: const Icon(Icons.watch_later_outlined, size: 20),
+                  title: const Text('添加至「稍后再看」', style: titleStyle),
                 ),
-              if (!isFileSource)
-                ListTile(
-                  dense: true,
-                  onTap: () {
-                    Get.back();
-                    videoDetailCtr.onDownload(this.context);
-                  },
-                  leading: const Icon(MdiIcons.folderDownloadOutline, size: 20),
-                  title: const Text('离线缓存', style: titleStyle),
-                ),
-              if (widget.videoDetailCtr.cover.value.isNotEmpty)
-                ListTile(
-                  dense: true,
-                  onTap: () {
-                    Get.back();
-                    ImageUtils.downloadImg([widget.videoDetailCtr.cover.value]);
-                  },
-                  leading: const Icon(Icons.image_outlined, size: 20),
-                  title: const Text('保存封面', style: titleStyle),
-                ),
-              ListTile(
-                dense: true,
-                onTap: () {
-                  Get.back();
-                  shutdownTimerService.showScheduleExitDialog(
-                    this.context,
-                    isFullScreen: isFullScreen,
-                  );
-                },
-                leading: const Icon(Icons.hourglass_top_outlined, size: 20),
-                title: const Text('定时关闭', style: titleStyle),
-                subtitle: shutdownTimerService.isActive
-                    ? ShutdownPanel(
-                        buildCountdownText: (text) =>
-                            Text(text == null ? '已结束' : '剩余 $text'),
-                        builder: (context, countdown, onCountdown, setState) =>
-                            countdown,
-                      )
-                    : null,
-              ),
-              if (!isFileSource) ...[
-                ListTile(
-                  dense: true,
-                  onTap: () {
-                    Get.back();
-                    videoDetailCtr.editPlayUrl();
-                  },
-                  leading: const Icon(Icons.link, size: 20),
-                  title: const Text('播放地址', style: titleStyle),
-                ),
-                ListTile(
-                  dense: true,
-                  onTap: () {
-                    Get.back();
-                    videoDetailCtr.queryVideoUrl(fromReset: true);
-                  },
-                  leading: const Icon(Icons.refresh_outlined, size: 20),
-                  title: const Text('重载视频', style: titleStyle),
-                ),
-              ],
-              PopupListTile<SuperResolutionType>(
-                dense: true,
-                leading: const Icon(
-                  Icons.stay_current_landscape_outlined,
-                  size: 20,
-                ),
-                title: const Text('超分辨率', style: titleStyle),
-                titleStyle: theme.textTheme.bodyLarge,
-                value: () {
-                  final value = plPlayerController.superResolutionType.value;
-                  return (
-                    value,
-                    plPlayerController.superResolutionUnsupported
-                        ? '系统播放器不支持'
-                        : value.label,
-                  );
-                },
-                itemBuilder: (_) => enumItemBuilder(SuperResolutionType.values),
-                onSelected: (value, setState) {
-                  plPlayerController.setShader(value);
-                  setState();
-                },
-                descPosType: .subtitle,
-                descStyle: subTitleStyle,
-              ),
-              if (PlatformUtils.isMobile)
-                if (plPlayerController.videoPlayerController case final player?)
-                  Builder(
-                    builder: (context) => ListTile(
-                      dense: true,
-                      leading: const Icon(Icons.volume_up, size: 20),
-                      title: const Text('播放器音量'),
-                      subtitle: Text(
-                        '当前: ${Pref.playerVolume.toStringAsFixed(0)}%',
-                      ),
-                      onTap: () => showPlayerVolumeDialog(
-                        context,
-                        () => (context as Element).markNeedsBuild(),
-                        onChanged: player.setVolume,
-                      ),
-                    ),
-                  ),
-              if (!isFileSource)
-                ListTile(
-                  dense: true,
-                  title: const Text('CDN 设置', style: titleStyle),
-                  leading: const Icon(MdiIcons.cloudPlusOutline, size: 20),
-                  subtitle: Text(
-                    '当前：${VideoUtils.cdnService.desc}，无法播放请切换',
-                    style: subTitleStyle,
-                  ),
-                  onTap: () async {
-                    Get.back();
-                    final result = await showDialog<CDNService>(
-                      context: context,
-                      builder: (context) => CdnSelectDialog(
-                        sample: videoInfo.dash?.video?.firstOrNull,
-                      ),
-                    );
-                    if (result != null) {
-                      VideoUtils.cdnService = result;
-                      setting.put(SettingBoxKey.CDNService, result.name);
-                      SmartDialog.showToast('已设置为 ${result.desc}，正在重载视频');
-                      videoDetailCtr.queryVideoUrl(fromReset: true);
-                    }
-                  },
-                ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Row(
-                  spacing: 10,
-                  children: [
-                    if (PlatformUtils.isDesktop) ...[
-                      ActionIconItem(
-                        tooltip: '向左旋转',
-                        onTap: () => videoDetailCtr.rotate = videoDetailCtr
-                            .calcRotate(-90),
-                        iconData: Icons.rotate_left,
-                      ),
-                      ActionIconItem(
-                        tooltip: '向右旋转',
-                        onTap: () => videoDetailCtr.rotate = videoDetailCtr
-                            .calcRotate(90),
-                        iconData: Icons.rotate_right,
-                      ),
-                    ],
-                    Obx(
-                      () => ActionRowLineItem(
-                        text: " 左右翻转 ",
-                        iconData: Icons.flip,
-                        onTap: plPlayerController.flipX.toggle,
-                        selectStatus: plPlayerController.flipX.value,
-                      ),
-                    ),
-                    Obx(
-                      () => ActionRowLineItem(
-                        text: " 上下翻转 ",
-                        iconData: CustomIcons.flip_rotate_90,
-                        onTap: plPlayerController.flipY.toggle,
-                        selectStatus: plPlayerController.flipY.value,
-                      ),
-                    ),
-                    if ((isFileSource &&
-                            !(plPlayerController.dataSource as FileSource)
-                                .isMp4) ||
-                        (!isFileSource &&
-                            videoDetailCtr.audioUrl?.isNotEmpty == true))
-                      Obx(() {
-                        final onlyPlayAudio =
-                            plPlayerController.onlyPlayAudio.value;
-                        return ActionRowLineItem(
-                          iconData: Icons.headphones,
-                          onTap: () {
-                            plPlayerController.onlyPlayAudio.value =
-                                !onlyPlayAudio;
-                            final player =
-                                plPlayerController.videoPlayerController!;
-                            // The system player has no audio-only mode:
-                            // reload, which picks mpv for audio-only.
-                            if (plPlayerController.usingSystemPlayer.value ||
-                                onlyPlayAudio &&
-                                    player.state.tracks.video.length <= 2) {
-                              videoDetailCtr.playerInit();
-                            } else {
-                              player.setProperty(
-                                'file-local-options/vid',
-                                onlyPlayAudio ? 'auto' : 'no',
-                              );
-                            }
-                          },
-                          text: " 听视频 ",
-                          selectStatus: onlyPlayAudio,
-                        );
-                      }),
-                    if (PlatformUtils.isMobile)
-                      Obx(
-                        () => ActionRowLineItem(
-                          iconData: Icons.play_circle_outline,
-                          onTap: plPlayerController.setContinuePlayInBackground,
-                          text: " 后台播放 ",
-                          selectStatus:
-                              plPlayerController.continuePlayInBackground.value,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (!isFileSource) ...[
-                ListTile(
-                  dense: true,
-                  onTap: () {
-                    Get.back();
-                    showSetVideoQa();
-                  },
-                  leading: const Icon(Icons.play_circle_outline, size: 20),
-                  title: const Text('选择画质', style: titleStyle),
-                  subtitle: Text(
-                    '当前画质 ${videoDetailCtr.currentVideoQa.value?.desc}',
-                    style: subTitleStyle,
-                  ),
-                ),
-                if (videoDetailCtr.currentAudioQa != null)
+                if (videoDetailCtr.epId == null)
                   ListTile(
                     dense: true,
                     onTap: () {
                       Get.back();
-                      showSetAudioQa();
+                      videoDetailCtr.showNoteList(context);
                     },
-                    leading: const Icon(Icons.album_outlined, size: 20),
-                    title: const Text('选择音质', style: titleStyle),
+                    leading: const Icon(Icons.note_alt_outlined, size: 20),
+                    title: const Text('查看笔记', style: titleStyle),
+                  ),
+                if (!isFileSource)
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      videoDetailCtr.onDownload(this.context);
+                    },
+                    leading: const Icon(
+                      MdiIcons.folderDownloadOutline,
+                      size: 20,
+                    ),
+                    title: const Text('离线缓存', style: titleStyle),
+                  ),
+                if (widget.videoDetailCtr.cover.value.isNotEmpty)
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      ImageUtils.downloadImg([
+                        widget.videoDetailCtr.cover.value,
+                      ]);
+                    },
+                    leading: const Icon(Icons.image_outlined, size: 20),
+                    title: const Text('保存封面', style: titleStyle),
+                  ),
+                ListTile(
+                  dense: true,
+                  onTap: () {
+                    Get.back();
+                    shutdownTimerService.showScheduleExitDialog(this.context);
+                  },
+                  leading: const Icon(Icons.hourglass_top_outlined, size: 20),
+                  title: const Text('定时关闭', style: titleStyle),
+                  subtitle: shutdownTimerService.isActive
+                      ? ShutdownPanel(
+                          buildCountdownText: (text) =>
+                              Text(text == null ? '已结束' : '剩余 $text'),
+                          builder: (
+                            context,
+                            countdown,
+                            onCountdown,
+                            setState,
+                          ) => countdown,
+                        )
+                      : null,
+                ),
+                if (!isFileSource) ...[
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      videoDetailCtr.editPlayUrl();
+                    },
+                    leading: const Icon(
+                      Icons.link,
+                      size: 20,
+                    ),
+                    title: const Text('播放地址', style: titleStyle),
+                  ),
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      videoDetailCtr.queryVideoUrl(fromReset: true);
+                    },
+                    leading: const Icon(Icons.refresh_outlined, size: 20),
+                    title: const Text('重载视频', style: titleStyle),
+                  ),
+                ],
+                PopupListTile<SuperResolutionType>(
+                  dense: true,
+                  leading: const Icon(
+                    Icons.stay_current_landscape_outlined,
+                    size: 20,
+                  ),
+                  title: const Text('超分辨率', style: titleStyle),
+                  titleStyle: theme.textTheme.bodyLarge,
+                  value: () {
+                    final value = plPlayerController.superResolutionType.value;
+                    return (
+                      value,
+                      plPlayerController.superResolutionUnsupported
+                          ? '系统播放器不支持'
+                          : value.label,
+                    );
+                  },
+                  itemBuilder: (_) => enumItemBuilder(
+                    SuperResolutionType.values,
+                  ),
+                  onSelected: (value, setState) {
+                    plPlayerController.setShader(value);
+                    setState();
+                  },
+                  descPosType: .subtitle,
+                  descStyle: subTitleStyle,
+                ),
+                if (PlatformUtils.isMobile)
+                  if (plPlayerController.videoPlayerController
+                      case final player?)
+                    Builder(
+                      builder: (context) => ListTile(
+                        dense: true,
+                        leading: const Icon(Icons.volume_up, size: 20),
+                        title: const Text('播放器音量'),
+                        subtitle: Text(
+                          '当前: ${Pref.playerVolume.toStringAsFixed(0)}%',
+                        ),
+                        onTap: () => showPlayerVolumeDialog(
+                          context,
+                          () => (context as Element).markNeedsBuild(),
+                          onChanged: player.setVolume,
+                        ),
+                      ),
+                    ),
+                if (!isFileSource)
+                  ListTile(
+                    dense: true,
+                    title: const Text('CDN 设置', style: titleStyle),
+                    leading: const Icon(MdiIcons.cloudPlusOutline, size: 20),
                     subtitle: Text(
-                      '当前音质 ${videoDetailCtr.currentAudioQa!.desc}',
+                      '当前：${VideoUtils.effectiveCdnDesc()}，无法播放请切换',
+                      style: subTitleStyle,
+                    ),
+                    onTap: () async {
+                      Get.back();
+                      // 用页面的 context，不用正在关闭的设置面板的。对话框
+                      // 走 DialogRoute，竖状态栏隐藏时由
+                      // IOSNativeTabBar.dialogSafeArea 在整个屏幕里居中
+                      if (!mounted) return;
+                      final result = await showDialog<CdnSelectResult>(
+                        context: this.context,
+                        builder: (context) => CdnSelectDialog(
+                          sample: videoInfo.dash?.video?.firstOrNull,
+                        ),
+                      );
+                      if (result == null) return;
+                      await applyCdnSelectResult(
+                        result,
+                        toastSuffix: mounted ? '，正在重载视频' : '',
+                      );
+                      if (mounted) {
+                        videoDetailCtr.queryVideoUrl(fromReset: true);
+                      }
+                    },
+                  ),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    spacing: 10,
+                    children: [
+                      if (PlatformUtils.isDesktop) ...[
+                        ActionIconItem(
+                          tooltip: '向左旋转',
+                          onTap: () => videoDetailCtr.rotate = videoDetailCtr
+                              .calcRotate(-90),
+                          iconData: Icons.rotate_left,
+                        ),
+                        ActionIconItem(
+                          tooltip: '向右旋转',
+                          onTap: () => videoDetailCtr.rotate = videoDetailCtr
+                              .calcRotate(90),
+                          iconData: Icons.rotate_right,
+                        ),
+                      ],
+                      Obx(
+                        () => ActionRowLineItem(
+                          text: " 左右翻转 ",
+                          iconData: Icons.flip,
+                          onTap: plPlayerController.flipX.toggle,
+                          selectStatus: plPlayerController.flipX.value,
+                        ),
+                      ),
+                      Obx(
+                        () => ActionRowLineItem(
+                          text: " 上下翻转 ",
+                          iconData: CustomIcons.flip_rotate_90,
+                          onTap: plPlayerController.flipY.toggle,
+                          selectStatus: plPlayerController.flipY.value,
+                        ),
+                      ),
+                      if ((isFileSource &&
+                              !(plPlayerController.dataSource as FileSource)
+                                  .isMp4) ||
+                          (!isFileSource &&
+                              videoDetailCtr.audioUrl?.isNotEmpty == true))
+                        Obx(
+                          () {
+                            final onlyPlayAudio =
+                                plPlayerController.onlyPlayAudio.value;
+                            return ActionRowLineItem(
+                              iconData: Icons.headphones,
+                              onTap: () {
+                                plPlayerController.onlyPlayAudio.value =
+                                    !onlyPlayAudio;
+                                final player =
+                                    plPlayerController.videoPlayerController!;
+                                // The system player has no audio-only mode:
+                                // reload, which picks mpv for audio-only.
+                                if (plPlayerController
+                                        .usingSystemPlayer
+                                        .value ||
+                                    onlyPlayAudio &&
+                                        player.state.tracks.video.length <= 2) {
+                                  videoDetailCtr.playerInit();
+                                } else {
+                                  player.setProperty(
+                                    'file-local-options/vid',
+                                    onlyPlayAudio ? 'auto' : 'no',
+                                  );
+                                }
+                              },
+                              text: " 听视频 ",
+                              selectStatus: onlyPlayAudio,
+                            );
+                          },
+                        ),
+                      if (PlatformUtils.isMobile)
+                        Obx(
+                          () => ActionRowLineItem(
+                            iconData: Icons.play_circle_outline,
+                            onTap:
+                                plPlayerController.setContinuePlayInBackground,
+                            text: " 后台播放 ",
+                            selectStatus: plPlayerController
+                                .continuePlayInBackground
+                                .value,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (!isFileSource) ...[
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      showSetVideoQa();
+                    },
+                    leading: const Icon(Icons.play_circle_outline, size: 20),
+                    title: const Text('选择画质', style: titleStyle),
+                    subtitle: Text(
+                      '当前画质 ${videoDetailCtr.currentVideoQa.value?.desc}',
                       style: subTitleStyle,
                     ),
                   ),
+                  if (videoDetailCtr.currentAudioQa != null)
+                    ListTile(
+                      dense: true,
+                      onTap: () {
+                        Get.back();
+                        showSetAudioQa();
+                      },
+                      leading: const Icon(Icons.album_outlined, size: 20),
+                      title: const Text('选择音质', style: titleStyle),
+                      subtitle: Text(
+                        '当前音质 ${videoDetailCtr.currentAudioQa!.desc}',
+                        style: subTitleStyle,
+                      ),
+                    ),
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      showSetDecodeFormats();
+                    },
+                    leading: const Icon(Icons.av_timer_outlined, size: 20),
+                    title: const Text('解码格式', style: titleStyle),
+                    subtitle: Text(
+                      '当前解码格式 ${videoDetailCtr.currentDecodeFormats.description}',
+                      style: subTitleStyle,
+                    ),
+                  ),
+                ],
+                PopupListTile(
+                  dense: true,
+                  leading: const Icon(Icons.repeat, size: 20),
+                  title: const Text('播放顺序', style: titleStyle),
+                  titleStyle: theme.textTheme.bodyLarge,
+                  value: () {
+                    final value = plPlayerController.playRepeat;
+                    return (value, value.label);
+                  },
+                  itemBuilder: (_) => enumItemBuilder(PlayRepeat.values),
+                  onSelected: (value, setState) {
+                    plPlayerController.setPlayRepeat(value);
+                    setState();
+                  },
+                  descPosType: .subtitle,
+                  descStyle: subTitleStyle,
+                ),
                 ListTile(
                   dense: true,
                   onTap: () {
                     Get.back();
-                    showSetDecodeFormats();
+                    showDanmakuPool();
                   },
-                  leading: const Icon(Icons.av_timer_outlined, size: 20),
-                  title: const Text('解码格式', style: titleStyle),
-                  subtitle: Text(
-                    '当前解码格式 ${videoDetailCtr.currentDecodeFormats.description}',
-                    style: subTitleStyle,
+                  leading: const Icon(CustomIcons.dm_on, size: 20),
+                  title: const Text('弹幕列表', style: titleStyle),
+                ),
+                ListTile(
+                  dense: true,
+                  onTap: () {
+                    Get.back();
+                    showSetDanmaku();
+                  },
+                  leading: const Icon(CustomIcons.dm_settings, size: 20),
+                  title: const Text('弹幕设置', style: titleStyle),
+                ),
+                ListTile(
+                  dense: true,
+                  onTap: () {
+                    Get.back();
+                    showSetSubtitle();
+                  },
+                  leading: const Icon(Icons.subtitles_outlined, size: 20),
+                  title: const Text('字幕设置', style: titleStyle),
+                ),
+                ListTile(
+                  dense: true,
+                  onTap: () async {
+                    Get.back();
+                    try {
+                      final result = await FilePicker.pickFile(
+                        type: .custom,
+                        allowedExtensions: SubtitleUtils.exts,
+                      );
+                      if (result != null) {
+                        final file = result.xFile;
+                        final path = file.path;
+                        final name = file.name;
+                        final length = videoDetailCtr.subtitles.length;
+                        await videoDetailCtr.loadFileSubtitle(
+                          path: path,
+                          fileName: name,
+                        );
+                        videoDetailCtr.subtitles.add(
+                          Subtitle(
+                            id: null,
+                            lan: '',
+                            lanDoc: name.split('.').firstOrNull ?? name,
+                          ),
+                        );
+                        await videoDetailCtr.setSubtitle(length + 1);
+                      }
+                    } catch (e) {
+                      SmartDialog.showToast('加载失败: $e');
+                    }
+                  },
+                  leading: const Icon(Icons.file_open_outlined, size: 20),
+                  title: const Text('加载字幕', style: titleStyle),
+                ),
+                if (!videoDetailCtr.isFileSource &&
+                    videoDetailCtr.subtitles.isNotEmpty)
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      onExportSubtitle();
+                    },
+                    leading: const Icon(Icons.download_outlined, size: 20),
+                    title: const Text('保存字幕', style: titleStyle),
                   ),
+                if (plPlayerController.videoPlayerController case final player?)
+                  ListTile(
+                    dense: true,
+                    title: const Text('播放信息', style: titleStyle),
+                    leading: const Icon(Icons.info_outline, size: 20),
+                    onTap: () {
+                      if (plPlayerController.usingSystemPlayer.value) {
+                        showSystemPlayerInfo(
+                          context,
+                          player: plPlayerController.systemPlayer!,
+                        );
+                      } else {
+                        showPlayerInfo(
+                          context,
+                          player: player,
+                          route: plPlayerController.ripperPlaybackInfo,
+                        );
+                      }
+                    },
+                  ),
+                ListTile(
+                  dense: true,
+                  onTap: () {
+                    if (!Accounts.main.isLogin) {
+                      SmartDialog.showToast('账号未登录');
+                      return;
+                    }
+                    Get.back();
+                    PageUtils.reportVideo(videoDetailCtr.aid);
+                  },
+                  leading: const Icon(Icons.error_outline, size: 20),
+                  title: const Text('举报', style: titleStyle),
                 ),
               ],
-              PopupListTile(
-                dense: true,
-                leading: const Icon(Icons.repeat, size: 20),
-                title: const Text('播放顺序', style: titleStyle),
-                titleStyle: theme.textTheme.bodyLarge,
-                value: () {
-                  final value = plPlayerController.playRepeat;
-                  return (value, value.label);
-                },
-                itemBuilder: (_) => enumItemBuilder(PlayRepeat.values),
-                onSelected: (value, setState) {
-                  plPlayerController.setPlayRepeat(value);
-                  setState();
-                },
-                descPosType: .subtitle,
-                descStyle: subTitleStyle,
-              ),
-              ListTile(
-                dense: true,
-                onTap: () {
-                  Get.back();
-                  showDanmakuPool();
-                },
-                leading: const Icon(CustomIcons.dm_on, size: 20),
-                title: const Text('弹幕列表', style: titleStyle),
-              ),
-              ListTile(
-                dense: true,
-                onTap: () {
-                  Get.back();
-                  showSetDanmaku();
-                },
-                leading: const Icon(CustomIcons.dm_settings, size: 20),
-                title: const Text('弹幕设置', style: titleStyle),
-              ),
-              ListTile(
-                dense: true,
-                onTap: () {
-                  Get.back();
-                  showSetSubtitle();
-                },
-                leading: const Icon(Icons.subtitles_outlined, size: 20),
-                title: const Text('字幕设置', style: titleStyle),
-              ),
-              ListTile(
-                dense: true,
-                onTap: () async {
-                  Get.back();
-                  try {
-                    final result = await FilePicker.pickFile(
-                      type: .custom,
-                      allowedExtensions: SubtitleUtils.exts,
-                    );
-                    if (result != null) {
-                      final file = result.xFile;
-                      final path = file.path;
-                      final name = file.name;
-                      final length = videoDetailCtr.subtitles.length;
-                      await videoDetailCtr.loadFileSubtitle(
-                        path: path,
-                        fileName: name,
-                      );
-                      videoDetailCtr.subtitles.add(
-                        Subtitle(
-                          id: null,
-                          lan: '',
-                          lanDoc: name.split('.').firstOrNull ?? name,
-                        ),
-                      );
-                      await videoDetailCtr.setSubtitle(length + 1);
-                    }
-                  } catch (e) {
-                    SmartDialog.showToast('加载失败: $e');
-                  }
-                },
-                leading: const Icon(Icons.file_open_outlined, size: 20),
-                title: const Text('加载字幕', style: titleStyle),
-              ),
-              if (!videoDetailCtr.isFileSource &&
-                  videoDetailCtr.subtitles.isNotEmpty)
-                ListTile(
-                  dense: true,
-                  onTap: () {
-                    Get.back();
-                    onExportSubtitle();
-                  },
-                  leading: const Icon(Icons.download_outlined, size: 20),
-                  title: const Text('保存字幕', style: titleStyle),
-                ),
-              if (plPlayerController.videoPlayerController case final player?)
-                ListTile(
-                  dense: true,
-                  title: const Text('播放信息', style: titleStyle),
-                  leading: const Icon(Icons.info_outline, size: 20),
-                  onTap: () {
-                    if (plPlayerController.usingSystemPlayer.value) {
-                      showSystemPlayerInfo(
-                        context,
-                        player: plPlayerController.systemPlayer!,
-                      );
-                    } else {
-                      showPlayerInfo(
-                        context,
-                        player: player,
-                        route: plPlayerController.ripperPlaybackInfo,
-                      );
-                    }
-                  },
-                ),
-              ListTile(
-                dense: true,
-                onTap: () {
-                  if (!Accounts.main.isLogin) {
-                    SmartDialog.showToast('账号未登录');
-                    return;
-                  }
-                  Get.back();
-                  PageUtils.reportVideo(videoDetailCtr.aid);
-                },
-                leading: const Icon(Icons.error_outline, size: 20),
-                title: const Text('举报', style: titleStyle),
-              ),
-            ],
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
   }
 
   /// Rows of [showSystemPlayerInfo] from `SystemPlayerSession.info`.
@@ -822,7 +710,10 @@ class HeaderControlState extends State<HeaderControl>
             : null);
     // bilibili's declared rate; AVPlayer's measured one is only a fallback.
     final frameRate = info['frameRate'] ?? info['currentFrameRate'];
-    final media = [?str('videoUrl'), ?str('audioUrl')].join('\n');
+    final media = [
+      ?str('videoUrl'),
+      ?str('audioUrl'),
+    ].join('\n');
     // Read from the stream's format description: what the decoder gets,
     // unlike the declared range above.
     final hdrMetadata = [
@@ -836,7 +727,6 @@ class HeaderControlState extends State<HeaderControl>
 
     return [
       ('Player', 'AVPlayer (system player)'),
-      ('BTR', '未接管（系统播放器）'),
       ('Resolution', '${width ?? '-'}x${height ?? '-'}'),
       ('VideoCodecs', str('videoCodecs') ?? '-'),
       (
@@ -870,7 +760,10 @@ class HeaderControlState extends State<HeaderControl>
             : dolbyConfig,
       ),
       ('ContainsHDRVideo', str('containsHDRVideo') ?? '-'),
-      ('FrameRate', frameRate is num ? frameRate.toStringAsFixed(3) : '-'),
+      (
+        'FrameRate',
+        frameRate is num ? frameRate.toStringAsFixed(3) : '-',
+      ),
       ('AudioCodecs', str('audioCodecs') ?? '-'),
       ('Bitrate', mbps(info['indicatedBitrate'])),
       ('AverageVideoBitrate', mbps(info['averageVideoBitrate'])),
@@ -1041,7 +934,10 @@ class HeaderControlState extends State<HeaderControl>
           actions: [
             TextButton(
               onPressed: Get.back,
-              child: Text('确定', style: TextStyle(color: colorScheme.outline)),
+              child: Text(
+                '确定',
+                style: TextStyle(color: colorScheme.outline),
+              ),
             ),
           ],
         );
@@ -1061,151 +957,175 @@ class HeaderControlState extends State<HeaderControl>
     final List<FormatItem> videoFormat = videoInfo.supportFormats!;
     final availableQa = videoInfo.dash!.video!.availableVideoQualities;
 
-    showBottomSheet((context, setState) {
-      final theme = Theme.of(context);
-      return Padding(
-        padding: const EdgeInsets.all(12),
-        child: Material(
-          clipBehavior: Clip.hardEdge,
-          color: theme.colorScheme.surface,
-          borderRadius: const BorderRadius.all(Radius.circular(12)),
-          child: CustomScrollView(
-            slivers: [
-              SliverToBoxAdapter(
-                child: SizedBox(
-                  height: 45,
-                  child: GestureDetector(
-                    onTap: () => SmartDialog.showToast(
-                      '标灰画质需要bilibili会员（已是会员？请关闭无痕模式）；4k和杜比视界播放效果可能不佳',
-                    ),
-                    child: Row(
-                      spacing: 8,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const Text('选择画质', style: titleStyle),
-                        Icon(
-                          Icons.info_outline,
-                          size: 16,
-                          color: theme.colorScheme.outline,
-                        ),
-                      ],
+    showBottomSheet_(
+      (context, setState) {
+        final theme = Theme.of(context);
+        return Padding(
+          padding: const EdgeInsets.all(12),
+          child: Material(
+            clipBehavior: Clip.hardEdge,
+            color: theme.colorScheme.surface,
+            borderRadius: const BorderRadius.all(Radius.circular(12)),
+            child: CustomScrollView(
+              slivers: [
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 45,
+                    child: GestureDetector(
+                      onTap: () => SmartDialog.showToast(
+                        '标灰画质需要bilibili会员（已是会员？请关闭无痕模式）；4k和杜比视界播放效果可能不佳',
+                      ),
+                      child: Row(
+                        spacing: 8,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Text('选择画质', style: titleStyle),
+                          Icon(
+                            Icons.info_outline,
+                            size: 16,
+                            color: theme.colorScheme.outline,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              SliverList.builder(
-                itemCount: videoFormat.length,
-                itemBuilder: (context, index) {
-                  final item = videoFormat[index];
-                  final isCurr = currentVideoQa.code == item.quality;
-                  return ListTile(
-                    dense: true,
-                    onTap: () async {
-                      if (isCurr) {
-                        return;
-                      }
-                      Get.back();
-                      final int quality = item.quality!;
-                      final newQa = VideoQuality.fromCode(quality);
-                      videoDetailCtr
-                        ..plPlayerController.cacheVideoQa = newQa.code
-                        ..currentVideoQa.value = newQa
-                        ..updatePlayer();
+                SliverList.builder(
+                  itemCount: videoFormat.length,
+                  itemBuilder: (context, index) {
+                    final item = videoFormat[index];
+                    final isCurr = currentVideoQa.code == item.quality;
+                    return ListTile(
+                      dense: true,
+                      onTap: () async {
+                        if (isCurr) {
+                          return;
+                        }
+                        Get.back();
+                        final int quality = item.quality!;
+                        final newQa = VideoQuality.fromCode(quality);
+                        videoDetailCtr
+                          ..plPlayerController.cacheVideoQa = newQa.code
+                          ..currentVideoQa.value = newQa
+                          ..updatePlayer();
 
-                      SmartDialog.showToast("画质已变为：${newQa.desc}");
+                        SmartDialog.showToast("画质已变为：${newQa.desc}");
 
-                      // update
-                      if (!plPlayerController.tempPlayerConf) {
-                        setting.put(
-                          await ConnectivityUtils.isWiFi
-                              ? SettingBoxKey.defaultVideoQa
-                              : SettingBoxKey.defaultVideoQaCellular,
-                          quality,
-                        );
-                      }
-                    },
-                    // 可能包含会员解锁画质
-                    enabled: availableQa.contains(item.quality),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                    title: Text(item.newDesc!),
-                    trailing: isCurr
-                        ? Icon(Icons.done, color: theme.colorScheme.primary)
-                        : Text(item.format!, style: subTitleStyle),
-                  );
-                },
-              ),
-            ],
+                        // update
+                        if (!plPlayerController.tempPlayerConf) {
+                          setting.put(
+                            await ConnectivityUtils.isWiFi
+                                ? SettingBoxKey.defaultVideoQa
+                                : SettingBoxKey.defaultVideoQaCellular,
+                            quality,
+                          );
+                        }
+                      },
+                      // 可能包含会员解锁画质
+                      enabled: availableQa.contains(item.quality),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                      ),
+                      title: Text(item.newDesc!),
+                      trailing: isCurr
+                          ? Icon(
+                              Icons.done,
+                              color: theme.colorScheme.primary,
+                            )
+                          : Text(
+                              item.format!,
+                              style: subTitleStyle,
+                            ),
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
   }
 
   /// 选择音质
   void showSetAudioQa() {
     final AudioQuality currentAudioQa = videoDetailCtr.currentAudioQa!;
     final List<AudioItem> audio = videoInfo.dash!.audio!;
-    showBottomSheet((context, setState) {
-      final theme = Theme.of(context);
-      return Padding(
-        padding: const EdgeInsets.all(12),
-        child: Material(
-          clipBehavior: Clip.hardEdge,
-          color: theme.colorScheme.surface,
-          borderRadius: const BorderRadius.all(Radius.circular(12)),
-          child: CustomScrollView(
-            slivers: [
-              const SliverToBoxAdapter(
-                child: SizedBox(
-                  height: 45,
-                  child: Center(child: Text('选择音质', style: titleStyle)),
+    showBottomSheet_(
+      (context, setState) {
+        final theme = Theme.of(context);
+        return Padding(
+          padding: const EdgeInsets.all(12),
+          child: Material(
+            clipBehavior: Clip.hardEdge,
+            color: theme.colorScheme.surface,
+            borderRadius: const BorderRadius.all(Radius.circular(12)),
+            child: CustomScrollView(
+              slivers: [
+                const SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 45,
+                    child: Center(
+                      child: Text('选择音质', style: titleStyle),
+                    ),
+                  ),
                 ),
-              ),
-              SliverList.builder(
-                itemCount: audio.length,
-                itemBuilder: (context, index) {
-                  final item = audio[index];
-                  final isCurr = currentAudioQa.code == item.id;
-                  return ListTile(
-                    dense: true,
-                    onTap: () async {
-                      if (isCurr) {
-                        return;
-                      }
-                      Get.back();
-                      final int quality = item.id;
-                      final newQa = AudioQuality.fromCode(quality);
-                      videoDetailCtr
-                        ..plPlayerController.cacheAudioQa = newQa.code
-                        ..currentAudioQa = newQa
-                        ..updatePlayer();
+                SliverList.builder(
+                  itemCount: audio.length,
+                  itemBuilder: (context, index) {
+                    final item = audio[index];
+                    final isCurr = currentAudioQa.code == item.id;
+                    return ListTile(
+                      dense: true,
+                      onTap: () async {
+                        if (isCurr) {
+                          return;
+                        }
+                        Get.back();
+                        final int quality = item.id;
+                        final newQa = AudioQuality.fromCode(quality);
+                        videoDetailCtr
+                          ..plPlayerController.cacheAudioQa = newQa.code
+                          ..currentAudioQa = newQa
+                          ..updatePlayer();
 
-                      SmartDialog.showToast("音质已变为：${newQa.desc}");
+                        SmartDialog.showToast("音质已变为：${newQa.desc}");
 
-                      // update
-                      if (!plPlayerController.tempPlayerConf) {
-                        setting.put(
-                          await ConnectivityUtils.isWiFi
-                              ? SettingBoxKey.defaultAudioQa
-                              : SettingBoxKey.defaultAudioQaCellular,
-                          quality,
-                        );
-                      }
-                    },
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                    title: Text(item.quality),
-                    subtitle: Text(item.codecs!, style: subTitleStyle),
-                    trailing: isCurr
-                        ? Icon(Icons.done, color: theme.colorScheme.primary)
-                        : null,
-                  );
-                },
-              ),
-            ],
+                        // update
+                        if (!plPlayerController.tempPlayerConf) {
+                          setting.put(
+                            await ConnectivityUtils.isWiFi
+                                ? SettingBoxKey.defaultAudioQa
+                                : SettingBoxKey.defaultAudioQaCellular,
+                            quality,
+                          );
+                        }
+                      },
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                      ),
+                      title: Text(item.quality),
+                      subtitle: item.codecs == null
+                          ? null
+                          : Text(
+                              item.codecs!,
+                              style: subTitleStyle,
+                            ),
+                      trailing: isCurr
+                          ? Icon(
+                              Icons.done,
+                              color: theme.colorScheme.primary,
+                            )
+                          : null,
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
   }
 
   // 选择解码格式
@@ -1222,56 +1142,60 @@ class HeaderControlState extends State<HeaderControl>
 
     // 当前选中的解码格式
     final curCodecs = videoDetailCtr.currentDecodeFormats.codes;
-    showBottomSheet((context, setState) {
-      final colorScheme = ColorScheme.of(context);
-      return Padding(
-        padding: const EdgeInsets.all(12),
-        child: Material(
-          clipBehavior: Clip.hardEdge,
-          color: colorScheme.surface,
-          borderRadius: const BorderRadius.all(Radius.circular(12)),
-          child: Column(
-            children: [
-              const SizedBox(
-                height: 45,
-                child: Center(child: Text('选择解码格式', style: titleStyle)),
-              ),
-              Expanded(
-                child: CustomScrollView(
-                  slivers: [
-                    SliverList.builder(
-                      itemCount: list.length,
-                      itemBuilder: (context, index) {
-                        final item = list[index];
-                        final format = VideoDecodeFormatType.fromString(item);
-                        final isCurr = curCodecs.any(item.startsWith);
-                        return ListTile(
-                          dense: true,
-                          onTap: () {
-                            if (isCurr) return;
-                            Get.back();
-                            videoDetailCtr
-                              ..currentDecodeFormats = format
-                              ..updatePlayer();
-                            SmartDialog.showToast("解码已变为：${format.name}");
-                          },
-                          contentPadding: const .symmetric(horizontal: 20),
-                          title: Text(format.description),
-                          subtitle: Text(item, style: subTitleStyle),
-                          trailing: isCurr
-                              ? Icon(Icons.done, color: colorScheme.primary)
-                              : null,
-                        );
-                      },
-                    ),
-                  ],
+    showBottomSheet_(
+      (context, setState) {
+        final colorScheme = ColorScheme.of(context);
+        return Padding(
+          padding: const EdgeInsets.all(12),
+          child: Material(
+            clipBehavior: Clip.hardEdge,
+            color: colorScheme.surface,
+            borderRadius: const BorderRadius.all(Radius.circular(12)),
+            child: Column(
+              children: [
+                const SizedBox(
+                  height: 45,
+                  child: Center(
+                    child: Text('选择解码格式', style: titleStyle),
+                  ),
                 ),
-              ),
-            ],
+                Expanded(
+                  child: CustomScrollView(
+                    slivers: [
+                      SliverList.builder(
+                        itemCount: list.length,
+                        itemBuilder: (context, index) {
+                          final item = list[index];
+                          final format = VideoDecodeFormatType.fromString(item);
+                          final isCurr = curCodecs.any(item.startsWith);
+                          return ListTile(
+                            dense: true,
+                            onTap: () {
+                              if (isCurr) return;
+                              Get.back();
+                              videoDetailCtr
+                                ..currentDecodeFormats = format
+                                ..updatePlayer();
+                              SmartDialog.showToast("解码已变为：${format.name}");
+                            },
+                            contentPadding: const .symmetric(horizontal: 20),
+                            title: Text(format.description),
+                            subtitle: Text(item, style: subTitleStyle),
+                            trailing: isCurr
+                                ? Icon(Icons.done, color: colorScheme.primary)
+                                : null,
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
   }
 
   void onExportSubtitle() {
@@ -1395,236 +1319,237 @@ class HeaderControlState extends State<HeaderControl>
 
   /// 字幕设置
   void showSetSubtitle() {
-    showBottomSheet(padding: () => isFullScreen ? const .only(bottom: 70) : .zero, (
-      context,
-      setState,
-    ) {
-      final theme = Theme.of(context);
+    showBottomSheet_(
+      padding: isFullScreen ? 70 : 0,
+      (context, setState) {
+        final theme = Theme.of(context);
 
-      const EdgeInsets sliderPadding = .symmetric(vertical: 16);
+        const EdgeInsets sliderPadding = .symmetric(vertical: 16);
 
-      final sliderTheme = SliderThemeData(
-        trackHeight: 10,
-        padding: const .symmetric(horizontal: 6),
-        trackShape: const MSliderTrackShape(),
-        thumbColor: theme.colorScheme.primary,
-        activeTrackColor: theme.colorScheme.primary,
-        inactiveTrackColor: theme.colorScheme.onInverseSurface,
-        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.0),
-      );
+        final sliderTheme = SliderThemeData(
+          trackHeight: 10,
+          padding: const .symmetric(horizontal: 6),
+          trackShape: const MSliderTrackShape(),
+          thumbColor: theme.colorScheme.primary,
+          activeTrackColor: theme.colorScheme.primary,
+          inactiveTrackColor: theme.colorScheme.onInverseSurface,
+          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.0),
+        );
 
-      void updateStrokeWidth(double val) {
-        plPlayerController
-          ..subtitleStrokeWidth = val
-          ..updateSubtitleStyle();
-        setState(() {});
-      }
+        void updateStrokeWidth(double val) {
+          plPlayerController
+            ..subtitleStrokeWidth = val
+            ..updateSubtitleStyle();
+          setState(() {});
+        }
 
-      void updateOpacity(double val) {
-        plPlayerController
-          ..subtitleBgOpacity = val.toPrecision(2)
-          ..updateSubtitleStyle();
-        setState(() {});
-      }
+        void updateOpacity(double val) {
+          plPlayerController
+            ..subtitleBgOpacity = val.toPrecision(2)
+            ..updateSubtitleStyle();
+          setState(() {});
+        }
 
-      void updateBottomPadding(double val) {
-        plPlayerController
-          ..subtitlePaddingB = val.round()
-          ..updateSubtitleStyle();
-        setState(() {});
-      }
+        void updateBottomPadding(double val) {
+          plPlayerController
+            ..subtitlePaddingB = val.round()
+            ..updateSubtitleStyle();
+          setState(() {});
+        }
 
-      void updateHorizontalPadding(double val) {
-        plPlayerController
-          ..subtitlePaddingH = val.round()
-          ..updateSubtitleStyle();
-        setState(() {});
-      }
+        void updateHorizontalPadding(double val) {
+          plPlayerController
+            ..subtitlePaddingH = val.round()
+            ..updateSubtitleStyle();
+          setState(() {});
+        }
 
-      void updateFontScaleFS(double val) {
-        plPlayerController
-          ..subtitleFontScaleFS = val.toPrecision(2)
-          ..updateSubtitleStyle();
-        setState(() {});
-      }
+        void updateFontScaleFS(double val) {
+          plPlayerController
+            ..subtitleFontScaleFS = val.toPrecision(2)
+            ..updateSubtitleStyle();
+          setState(() {});
+        }
 
-      void updateFontScale(double val) {
-        plPlayerController
-          ..subtitleFontScale = val.toPrecision(2)
-          ..updateSubtitleStyle();
-        setState(() {});
-      }
+        void updateFontScale(double val) {
+          plPlayerController
+            ..subtitleFontScale = val.toPrecision(2)
+            ..updateSubtitleStyle();
+          setState(() {});
+        }
 
-      void updateFontWeight(double val) {
-        plPlayerController
-          ..subtitleFontWeight = val.toInt()
-          ..updateSubtitleStyle();
-        setState(() {});
-      }
+        void updateFontWeight(double val) {
+          plPlayerController
+            ..subtitleFontWeight = val.toInt()
+            ..updateSubtitleStyle();
+          setState(() {});
+        }
 
-      return Padding(
-        padding: const EdgeInsets.all(12),
-        child: Material(
-          clipBehavior: Clip.hardEdge,
-          color: theme.colorScheme.surface,
-          borderRadius: const BorderRadius.all(Radius.circular(12)),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            child: SliderTheme(
-              data: sliderTheme,
-              child: ListView(
-                padding: EdgeInsets.zero,
-                children: [
-                  const SizedBox(
-                    height: 45,
-                    child: Center(child: Text('字幕设置', style: titleStyle)),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        '字体大小 ${(subtitleFontScale * 100).toStringAsFixed(1)}%',
+        return Padding(
+          padding: const EdgeInsets.all(12),
+          child: Material(
+            clipBehavior: Clip.hardEdge,
+            color: theme.colorScheme.surface,
+            borderRadius: const BorderRadius.all(Radius.circular(12)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: SliderTheme(
+                data: sliderTheme,
+                child: ListView(
+                  padding: EdgeInsets.zero,
+                  children: [
+                    const SizedBox(
+                      height: 45,
+                      child: Center(child: Text('字幕设置', style: titleStyle)),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '字体大小 ${(subtitleFontScale * 100).toStringAsFixed(1)}%',
+                        ),
+                        resetBtn(theme, '100.0%', () => updateFontScale(1.0)),
+                      ],
+                    ),
+                    Padding(
+                      padding: sliderPadding,
+                      child: Slider(
+                        min: 0.5,
+                        max: 2.5,
+                        value: subtitleFontScale,
+                        divisions: 200,
+                        label:
+                            '${(subtitleFontScale * 100).toStringAsFixed(1)}%',
+                        onChanged: updateFontScale,
                       ),
-                      resetBtn(theme, '100.0%', () => updateFontScale(1.0)),
-                    ],
-                  ),
-                  Padding(
-                    padding: sliderPadding,
-                    child: Slider(
-                      min: 0.5,
-                      max: 2.5,
-                      value: subtitleFontScale,
-                      divisions: 200,
-                      label: '${(subtitleFontScale * 100).toStringAsFixed(1)}%',
-                      onChanged: updateFontScale,
                     ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        '全屏字体大小 ${(subtitleFontScaleFS * 100).toStringAsFixed(1)}%',
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '全屏字体大小 ${(subtitleFontScaleFS * 100).toStringAsFixed(1)}%',
+                        ),
+                        resetBtn(theme, '150.0%', () => updateFontScaleFS(1.5)),
+                      ],
+                    ),
+                    Padding(
+                      padding: sliderPadding,
+                      child: Slider(
+                        min: 0.5,
+                        max: 2.5,
+                        value: subtitleFontScaleFS,
+                        divisions: 200,
+                        label:
+                            '${(subtitleFontScaleFS * 100).toStringAsFixed(1)}%',
+                        onChanged: updateFontScaleFS,
                       ),
-                      resetBtn(theme, '150.0%', () => updateFontScaleFS(1.5)),
-                    ],
-                  ),
-                  Padding(
-                    padding: sliderPadding,
-                    child: Slider(
-                      min: 0.5,
-                      max: 2.5,
-                      value: subtitleFontScaleFS,
-                      divisions: 200,
-                      label:
-                          '${(subtitleFontScaleFS * 100).toStringAsFixed(1)}%',
-                      onChanged: updateFontScaleFS,
                     ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('字体粗细 ${subtitleFontWeight + 1}（可能无法精确调节）'),
-                      resetBtn(theme, 6, () => updateFontWeight(5)),
-                    ],
-                  ),
-                  Padding(
-                    padding: sliderPadding,
-                    child: Slider(
-                      min: 0,
-                      max: 8,
-                      value: subtitleFontWeight.toDouble(),
-                      divisions: 8,
-                      label: '${subtitleFontWeight + 1}',
-                      onChanged: updateFontWeight,
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('字体粗细 ${subtitleFontWeight + 1}（可能无法精确调节）'),
+                        resetBtn(theme, 6, () => updateFontWeight(5)),
+                      ],
                     ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('描边粗细 $subtitleStrokeWidth'),
-                      resetBtn(theme, 2.0, () => updateStrokeWidth(2.0)),
-                    ],
-                  ),
-                  Padding(
-                    padding: sliderPadding,
-                    child: Slider(
-                      min: 0,
-                      max: 5,
-                      value: subtitleStrokeWidth,
-                      divisions: 10,
-                      label: '$subtitleStrokeWidth',
-                      onChanged: updateStrokeWidth,
-                    ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('左右边距 $subtitlePaddingH'),
-                      resetBtn(theme, 24, () => updateHorizontalPadding(24)),
-                    ],
-                  ),
-                  Padding(
-                    padding: sliderPadding,
-                    child: Slider(
-                      min: 0,
-                      max: 100,
-                      value: subtitlePaddingH.toDouble(),
-                      divisions: 100,
-                      label: '$subtitlePaddingH',
-                      onChanged: updateHorizontalPadding,
-                    ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('底部边距 $subtitlePaddingB'),
-                      resetBtn(theme, 24, () => updateBottomPadding(24)),
-                    ],
-                  ),
-                  Padding(
-                    padding: sliderPadding,
-                    child: Slider(
-                      min: 0,
-                      max: 200,
-                      value: subtitlePaddingB.toDouble(),
-                      divisions: 200,
-                      label: '$subtitlePaddingB',
-                      onChanged: updateBottomPadding,
-                    ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        '背景不透明度 ${(subtitleBgOpacity * 100).toStringAsFixed(1)}%',
+                    Padding(
+                      padding: sliderPadding,
+                      child: Slider(
+                        min: 0,
+                        max: 8,
+                        value: subtitleFontWeight.toDouble(),
+                        divisions: 8,
+                        label: '${subtitleFontWeight + 1}',
+                        onChanged: updateFontWeight,
                       ),
-                      resetBtn(theme, '67%', () => updateOpacity(0.67)),
-                    ],
-                  ),
-                  Padding(
-                    padding: sliderPadding,
-                    child: Slider(
-                      min: 0,
-                      max: 1,
-                      divisions: 100,
-                      value: subtitleBgOpacity,
-                      onChanged: updateOpacity,
                     ),
-                  ),
-                ],
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('描边粗细 $subtitleStrokeWidth'),
+                        resetBtn(theme, 2.0, () => updateStrokeWidth(2.0)),
+                      ],
+                    ),
+                    Padding(
+                      padding: sliderPadding,
+                      child: Slider(
+                        min: 0,
+                        max: 5,
+                        value: subtitleStrokeWidth,
+                        divisions: 10,
+                        label: '$subtitleStrokeWidth',
+                        onChanged: updateStrokeWidth,
+                      ),
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('左右边距 $subtitlePaddingH'),
+                        resetBtn(theme, 24, () => updateHorizontalPadding(24)),
+                      ],
+                    ),
+                    Padding(
+                      padding: sliderPadding,
+                      child: Slider(
+                        min: 0,
+                        max: 100,
+                        value: subtitlePaddingH.toDouble(),
+                        divisions: 100,
+                        label: '$subtitlePaddingH',
+                        onChanged: updateHorizontalPadding,
+                      ),
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('底部边距 $subtitlePaddingB'),
+                        resetBtn(theme, 24, () => updateBottomPadding(24)),
+                      ],
+                    ),
+                    Padding(
+                      padding: sliderPadding,
+                      child: Slider(
+                        min: 0,
+                        max: 200,
+                        value: subtitlePaddingB.toDouble(),
+                        divisions: 200,
+                        label: '$subtitlePaddingB',
+                        onChanged: updateBottomPadding,
+                      ),
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '背景不透明度 ${(subtitleBgOpacity * 100).toStringAsFixed(1)}%',
+                        ),
+                        resetBtn(theme, '67%', () => updateOpacity(0.67)),
+                      ],
+                    ),
+                    Padding(
+                      padding: sliderPadding,
+                      child: Slider(
+                        min: 0,
+                        max: 1,
+                        divisions: 100,
+                        value: subtitleBgOpacity,
+                        onChanged: updateOpacity,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
-      );
-    })?.whenComplete(plPlayerController.putSubtitleSettings);
+        );
+      },
+    )?.whenComplete(plPlayerController.putSubtitleSettings);
   }
 
   void showDanmakuPool() {
     final ctr = plPlayerController.danmakuController;
     if (ctr == null) return;
-    showBottomSheet((context, setState) {
+    showBottomSheet_((context, setState) {
       final theme = Theme.of(context);
       return Container(
         margin: const EdgeInsets.all(12),
@@ -1692,7 +1617,10 @@ class HeaderControlState extends State<HeaderControl>
           dense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: 14),
           onLongPress: () => Utils.copyText(item.content.text),
-          title: Text(item.content.text, style: const TextStyle(fontSize: 14)),
+          title: Text(
+            item.content.text,
+            style: const TextStyle(fontSize: 14),
+          ),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -1760,419 +1688,430 @@ class HeaderControlState extends State<HeaderControl>
   static const btnHeight = 34.0;
   static const btnStyle = ButtonStyle(padding: WidgetStatePropertyAll(.zero));
 
+  Widget _titleBuilder() {
+    final videoDetail = introController.videoDetail.value;
+    final String title;
+    if (isFileSource || videoDetail.videos == 1) {
+      title = videoDetail.title!;
+    } else {
+      title =
+          videoDetail.pages
+              ?.firstWhereOrNull(
+                (e) => e.cid == videoDetailCtr.cid.value,
+              )
+              ?.part ??
+          videoDetail.title!;
+    }
+    return MarqueeText(
+      title,
+      spacing: 30,
+      velocity: 30,
+      strutStyle: const StrutStyle(fontSize: 16, leading: 0),
+      style: const TextStyle(color: Colors.white, fontSize: 16),
+      provider: effectiveProvider,
+    );
+  }
+
+  Widget _watchingBuilder() {
+    return Text(
+      '${introController.total.value}人正在看',
+      style: const TextStyle(
+        color: Colors.white,
+        fontSize: 11,
+      ),
+    );
+  }
+
+  Widget _buildLeading() {
+    return Row(
+      mainAxisSize: .min,
+      children: [
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: IconButton(
+            tooltip: '返回',
+            style: btnStyle,
+            icon: const Icon(
+              FontAwesomeIcons.arrowLeft,
+              size: 15,
+              color: Colors.white,
+            ),
+            onPressed: () =>
+                plPlayerController.onPopInvokedWithResult(false, null),
+          ),
+        ),
+        if (!plPlayerController.isDesktopPip && (!isFullScreen || !isPortrait))
+          SizedBox(
+            width: btnWidth,
+            height: btnHeight,
+            child: IconButton(
+              tooltip: '返回主页',
+              style: btnStyle,
+              icon: const Icon(
+                FontAwesomeIcons.house,
+                size: 15,
+                color: Colors.white,
+              ),
+              onPressed: plPlayerController.onCloseAll,
+            ),
+          ),
+        if (showInlineClock)
+          IgnorePointer(
+            child: Container(
+              constraints: const BoxConstraints(minWidth: btnWidth),
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Row(
+                mainAxisSize: .min,
+                mainAxisAlignment: .center,
+                children: timeBatteryWidgets,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildActions(bool isFSOrPip) {
+    return Row(
+      mainAxisSize: .min,
+      children: [
+        if (!showInlineClock) ...timeBatteryWidgets,
+        if (PlatformUtils.isDesktop)
+          Obx(() {
+            final isAlwaysOnTop = plPlayerController.isAlwaysOnTop.value;
+            return SizedBox(
+              width: btnWidth,
+              height: btnHeight,
+              child: IconButton(
+                style: btnStyle,
+                tooltip: '${isAlwaysOnTop ? '取消' : ''}置顶',
+                onPressed: () =>
+                    plPlayerController.setAlwaysOnTop(!isAlwaysOnTop),
+                icon: isAlwaysOnTop
+                    ? const Icon(
+                        size: 19,
+                        Icons.push_pin,
+                        color: Colors.white,
+                      )
+                    : const Icon(
+                        size: 19,
+                        Icons.push_pin_outlined,
+                        color: Colors.white,
+                      ),
+              ),
+            );
+          }),
+        if (!isFSOrPip && videoDetailCtr.isUgc)
+          SizedBox(
+            width: btnWidth,
+            height: btnHeight,
+            child: IconButton(
+              tooltip: '听音频',
+              style: btnStyle,
+              onPressed: videoDetailCtr.toAudioPage,
+              icon: const Icon(
+                Icons.headphones_outlined,
+                size: 19,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        if (!isFileSource) ...[
+          if (!isFSOrPip)
+            SizedBox(
+              width: btnWidth,
+              height: btnHeight,
+              child: IconButton(
+                tooltip: '投屏',
+                style: btnStyle,
+                onPressed: videoDetailCtr.onCast,
+                icon: const Icon(
+                  Icons.cast,
+                  size: 19,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+          if (kDebugMode || plPlayerController.enableSponsorBlock)
+            SizedBox(
+              width: btnWidth,
+              height: btnHeight,
+              child: IconButton(
+                tooltip: '提交片段',
+                style: btnStyle,
+                onPressed: () => videoDetailCtr.onBlock(context),
+                icon: const Icon(
+                  CustomIcons.shield_play_arrow,
+                  size: 20,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+        ],
+        if (plPlayerController.enableBlock)
+          Obx(
+            () => videoDetailCtr.segmentProgressList.isNotEmpty
+                ? SizedBox(
+                    width: btnWidth,
+                    height: btnHeight,
+                    child: IconButton(
+                      tooltip: '片段信息',
+                      style: btnStyle,
+                      onPressed: videoDetailCtr.showSBDetail,
+                      icon: const Icon(
+                        MdiIcons.advertisements,
+                        size: 19,
+                        color: Colors.white,
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        if (!isPortrait || isFullScreen || PlatformUtils.isDesktop) ...[
+          SizedBox(
+            width: btnWidth,
+            height: btnHeight,
+            child: IconButton(
+              tooltip: '发弹幕',
+              style: btnStyle,
+              onPressed: videoDetailCtr.showShootDanmakuSheet,
+              icon: const Icon(
+                Icons.comment_outlined,
+                size: 19,
+                color: Colors.white,
+              ),
+            ),
+          ),
+          SizedBox(
+            width: btnWidth,
+            height: btnHeight,
+            child: Obx(
+              () {
+                final enableShowDanmaku =
+                    plPlayerController.enableShowDanmaku.value;
+                return IconButton(
+                  tooltip: "${enableShowDanmaku ? '关闭' : '开启'}弹幕",
+                  style: btnStyle,
+                  onPressed: () {
+                    final newVal = !enableShowDanmaku;
+                    plPlayerController.enableShowDanmaku.value = newVal;
+                    if (!plPlayerController.tempPlayerConf) {
+                      setting.put(
+                        SettingBoxKey.enableShowDanmaku,
+                        newVal,
+                      );
+                    }
+                  },
+                  icon: enableShowDanmaku
+                      ? const Icon(
+                          size: 20,
+                          CustomIcons.dm_on,
+                          color: Colors.white,
+                        )
+                      : const Icon(
+                          size: 20,
+                          CustomIcons.dm_off,
+                          color: Colors.white,
+                        ),
+                );
+              },
+            ),
+          ),
+        ],
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: IconButton(
+            tooltip: '弹幕设置',
+            style: btnStyle,
+            onPressed: showSetDanmaku,
+            icon: const Icon(
+              size: 20,
+              CustomIcons.dm_settings,
+              color: Colors.white,
+            ),
+          ),
+        ),
+        if ((Platform.isAndroid && PiliAndroidHelper.isPipAvailable) ||
+            (Platform.isIOS && IOSPipHelper.isAvailable) ||
+            (PlatformUtils.isDesktop &&
+                (plPlayerController.isDesktopPip || !isFullScreen)))
+          SizedBox(
+            width: btnWidth,
+            height: btnHeight,
+            child: IconButton(
+              tooltip: '画中画',
+              style: btnStyle,
+              onPressed: () {
+                if (PlatformUtils.isDesktop) {
+                  plPlayerController.toggleDesktopPip();
+                } else {
+                  plPlayerController.enterPip();
+                }
+              },
+              icon: const Icon(
+                Icons.picture_in_picture_outlined,
+                size: 19,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: IconButton(
+            tooltip: "更多设置",
+            style: btnStyle,
+            onPressed: showSettingSheet,
+            icon: const Icon(
+              Icons.more_vert_outlined,
+              size: 19,
+              color: Colors.white,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSubactions() {
+    return Row(
+      mainAxisAlignment: .end,
+      crossAxisAlignment: .start,
+      children: [
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: Obx(
+            () => ActionItem(
+              expand: false,
+              icon: const Icon(
+                FontAwesomeIcons.thumbsUp,
+                color: Colors.white,
+              ),
+              selectIcon: const Icon(FontAwesomeIcons.solidThumbsUp),
+              selectStatus: introController.hasLike.value,
+              semanticsLabel: '点赞',
+              animation: introController.tripleAnimation,
+              onStartTriple: () {
+                plPlayerController.tripling = true;
+                introController.onStartTriple();
+              },
+              onCancelTriple: ([bool isTapUp = false]) {
+                plPlayerController
+                  ..tripling = false
+                  ..hideTaskControls();
+                introController.onCancelTriple(isTapUp);
+              },
+            ),
+          ),
+        ),
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: Obx(
+            () => ActionItem(
+              expand: false,
+              animation: introController.tripleAnimation,
+              icon: const Icon(
+                FontAwesomeIcons.b,
+                color: Colors.white,
+              ),
+              selectIcon: const Icon(FontAwesomeIcons.b),
+              onTap: introController.actionCoinVideo,
+              selectStatus: introController.hasCoin,
+              semanticsLabel: '投币',
+            ),
+          ),
+        ),
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: Obx(
+            () => ActionItem(
+              expand: false,
+              animation: introController.tripleAnimation,
+              icon: const Icon(
+                FontAwesomeIcons.star,
+                color: Colors.white,
+              ),
+              selectIcon: const Icon(FontAwesomeIcons.solidStar),
+              onTap: () => introController.showFavBottomSheet(context),
+              onLongPress: () => introController.showFavBottomSheet(
+                context,
+                isLongPress: true,
+              ),
+              selectStatus: introController.hasFav.value,
+              semanticsLabel: '收藏',
+            ),
+          ),
+        ),
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: ActionItem(
+            expand: false,
+            icon: const Icon(CustomIcons.download, color: Colors.white),
+            onTap: () => videoDetailCtr.onDownload(context),
+            text: '缓存',
+            semanticsLabel: '缓存',
+          ),
+        ),
+        SizedBox(
+          width: btnWidth,
+          height: btnHeight,
+          child: ActionItem(
+            expand: false,
+            icon: const Icon(
+              FontAwesomeIcons.shareFromSquare,
+              color: Colors.white,
+            ),
+            onTap: () => introController.actionShareVideo(context),
+            semanticsLabel: '分享',
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isFullScreen = this.isFullScreen;
     final isFSOrPip = isFullScreen || plPlayerController.isDesktopPip;
     final showFSActionItem =
         !isFileSource && plPlayerController.showFSActionItem && isFSOrPip;
-    final inlineMode = !isFSOrPip && widget.hidesSystemClock
-        ? Pref.inlineClockMode
-        : null;
-    showCurrTimeIfNeeded(isFullScreen, inlineMode: inlineMode);
+
+    showCurrTimeIfNeeded(
+      isFullScreen,
+      inlineMode: !isFSOrPip && widget.hidesSystemClock
+          ? Pref.inlineClockMode
+          : null,
+    );
 
     Widget? title;
+    Widget? subtitle;
     if (introController.videoDetail.value.title != null &&
         (isFullScreen ||
             ((!horizontalScreen || plPlayerController.isDesktopPip) &&
                 !isPortrait))) {
       title = Padding(
-        key: titleKey,
-        padding: isPortrait
-            ? EdgeInsets.zero
-            : const EdgeInsets.only(right: 10),
-        child: Obx(() {
-          final videoDetail = introController.videoDetail.value;
-          final String title;
-          if (isFileSource || videoDetail.videos == 1) {
-            title = videoDetail.title!;
-          } else {
-            title =
-                videoDetail.pages
-                    ?.firstWhereOrNull((e) => e.cid == videoDetailCtr.cid.value)
-                    ?.part ??
-                videoDetail.title!;
-          }
-          return MarqueeText(
-            title,
-            spacing: 30,
-            velocity: 30,
-            strutStyle: const StrutStyle(fontSize: 16, leading: 0),
-            style: const TextStyle(color: Colors.white, fontSize: 16),
-            provider: effectiveProvider,
-          );
-        }),
+        padding: isPortrait ? .zero : const .only(right: 10),
+        child: Obx(_titleBuilder),
       );
       if (introController.isShowOnlineTotal) {
-        title = Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            title,
-            Obx(
-              () => Text(
-                '${introController.total.value}人正在看',
-                style: const TextStyle(color: Colors.white, fontSize: 11),
-              ),
-            ),
-          ],
-        );
+        subtitle = Obx(_watchingBuilder);
       }
     }
 
-    final status = timeBatteryWidgets;
-    final inlineClock = inlineMode != null && status != null;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Column(
-        mainAxisSize: .min,
-        children: [
-          PlayerBar(
-            left: Row(
-              mainAxisSize: .min,
-              children: [
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: IconButton(
-                    tooltip: '返回',
-                    style: btnStyle,
-                    icon: const Icon(
-                      FontAwesomeIcons.arrowLeft,
-                      size: 15,
-                      color: Colors.white,
-                    ),
-                    onPressed: () =>
-                        plPlayerController.onPopInvokedWithResult(false, null),
-                  ),
-                ),
-                if (!plPlayerController.isDesktopPip &&
-                    (!isFullScreen || !isPortrait))
-                  SizedBox(
-                    width: btnWidth,
-                    height: btnHeight,
-                    child: IconButton(
-                      tooltip: '返回主页',
-                      style: btnStyle,
-                      icon: const Icon(
-                        FontAwesomeIcons.house,
-                        size: 15,
-                        color: Colors.white,
-                      ),
-                      onPressed: plPlayerController.onCloseAll,
-                    ),
-                  ),
-                if (inlineClock)
-                  IgnorePointer(
-                    child: Container(
-                      constraints: const BoxConstraints(minWidth: btnWidth),
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Row(
-                        mainAxisSize: .min,
-                        mainAxisAlignment: .center,
-                        children: status,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-            right: Row(
-              mainAxisSize: .min,
-              children: [
-                if (!inlineClock) ...?status,
-                if (PlatformUtils.isDesktop && !plPlayerController.isDesktopPip)
-                  Obx(() {
-                    final isAlwaysOnTop =
-                        plPlayerController.isAlwaysOnTop.value;
-                    return SizedBox(
-                      width: btnWidth,
-                      height: btnHeight,
-                      child: IconButton(
-                        style: btnStyle,
-                        tooltip: '${isAlwaysOnTop ? '取消' : ''}置顶',
-                        onPressed: () =>
-                            plPlayerController.setAlwaysOnTop(!isAlwaysOnTop),
-                        icon: isAlwaysOnTop
-                            ? const Icon(
-                                size: 19,
-                                Icons.push_pin,
-                                color: Colors.white,
-                              )
-                            : const Icon(
-                                size: 19,
-                                Icons.push_pin_outlined,
-                                color: Colors.white,
-                              ),
-                      ),
-                    );
-                  }),
-                if (!isFileSource) ...[
-                  if (!isFSOrPip) ...[
-                    if (videoDetailCtr.isUgc)
-                      SizedBox(
-                        width: btnWidth,
-                        height: btnHeight,
-                        child: IconButton(
-                          tooltip: '听音频',
-                          style: btnStyle,
-                          onPressed: videoDetailCtr.toAudioPage,
-                          icon: const Icon(
-                            Icons.headphones_outlined,
-                            size: 19,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-                    SizedBox(
-                      width: btnWidth,
-                      height: btnHeight,
-                      child: IconButton(
-                        tooltip: '投屏',
-                        style: btnStyle,
-                        onPressed: videoDetailCtr.onCast,
-                        icon: const Icon(
-                          Icons.cast,
-                          size: 19,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (kDebugMode || plPlayerController.enableSponsorBlock)
-                    SizedBox(
-                      width: btnWidth,
-                      height: btnHeight,
-                      child: IconButton(
-                        tooltip: '提交片段',
-                        style: btnStyle,
-                        onPressed: () => videoDetailCtr.onBlock(context),
-                        icon: const Icon(
-                          CustomIcons.shield_play_arrow,
-                          size: 20,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                ],
-                if (plPlayerController.enableBlock)
-                  Obx(
-                    () => videoDetailCtr.segmentProgressList.isNotEmpty
-                        ? SizedBox(
-                            width: btnWidth,
-                            height: btnHeight,
-                            child: IconButton(
-                              tooltip: '片段信息',
-                              style: btnStyle,
-                              onPressed: videoDetailCtr.showSBDetail,
-                              icon: const Icon(
-                                MdiIcons.advertisements,
-                                size: 19,
-                                color: Colors.white,
-                              ),
-                            ),
-                          )
-                        : const SizedBox.shrink(),
-                  ),
-                if (!isPortrait || isFullScreen || PlatformUtils.isDesktop) ...[
-                  SizedBox(
-                    width: btnWidth,
-                    height: btnHeight,
-                    child: IconButton(
-                      tooltip: '发弹幕',
-                      style: btnStyle,
-                      onPressed: videoDetailCtr.showShootDanmakuSheet,
-                      icon: const Icon(
-                        Icons.comment_outlined,
-                        size: 19,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                  SizedBox(
-                    width: btnWidth,
-                    height: btnHeight,
-                    child: Obx(() {
-                      final enableShowDanmaku =
-                          plPlayerController.enableShowDanmaku.value;
-                      return IconButton(
-                        tooltip: "${enableShowDanmaku ? '关闭' : '开启'}弹幕",
-                        style: btnStyle,
-                        onPressed: () {
-                          final newVal = !enableShowDanmaku;
-                          plPlayerController.enableShowDanmaku.value = newVal;
-                          if (!plPlayerController.tempPlayerConf) {
-                            setting.put(
-                              SettingBoxKey.enableShowDanmaku,
-                              newVal,
-                            );
-                          }
-                        },
-                        icon: enableShowDanmaku
-                            ? const Icon(
-                                size: 20,
-                                CustomIcons.dm_on,
-                                color: Colors.white,
-                              )
-                            : const Icon(
-                                size: 20,
-                                CustomIcons.dm_off,
-                                color: Colors.white,
-                              ),
-                      );
-                    }),
-                  ),
-                ],
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: IconButton(
-                    tooltip: '弹幕设置',
-                    style: btnStyle,
-                    onPressed: showSetDanmaku,
-                    icon: const Icon(
-                      size: 20,
-                      CustomIcons.dm_settings,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-                if ((Platform.isAndroid && PiliAndroidHelper.isPipAvailable) ||
-                    (Platform.isIOS && IOSPipHelper.isAvailable) ||
-                    (PlatformUtils.isDesktop && !isFullScreen))
-                  SizedBox(
-                    width: btnWidth,
-                    height: btnHeight,
-                    child: IconButton(
-                      tooltip: '画中画',
-                      style: btnStyle,
-                      onPressed: () {
-                        if (PlatformUtils.isDesktop) {
-                          plPlayerController.toggleDesktopPip();
-                        } else {
-                          plPlayerController.enterPip();
-                        }
-                      },
-                      icon: const Icon(
-                        Icons.picture_in_picture_outlined,
-                        size: 19,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: IconButton(
-                    tooltip: "更多设置",
-                    style: btnStyle,
-                    onPressed: showSettingSheet,
-                    icon: const Icon(
-                      Icons.more_vert_outlined,
-                      size: 19,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            title: title,
-          ),
-          if (showFSActionItem)
-            Row(
-              mainAxisAlignment: .end,
-              crossAxisAlignment: .start,
-              children: [
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: Obx(
-                    () => ActionItem(
-                      expand: false,
-                      icon: const Icon(
-                        FontAwesomeIcons.thumbsUp,
-                        color: Colors.white,
-                      ),
-                      selectIcon: const Icon(FontAwesomeIcons.solidThumbsUp),
-                      selectStatus: introController.hasLike.value,
-                      semanticsLabel: '点赞',
-                      animation: introController.tripleAnimation,
-                      onStartTriple: () {
-                        plPlayerController.tripling = true;
-                        introController.onStartTriple();
-                      },
-                      onCancelTriple: ([bool isTapUp = false]) {
-                        plPlayerController
-                          ..tripling = false
-                          ..hideTaskControls();
-                        introController.onCancelTriple(isTapUp);
-                      },
-                    ),
-                  ),
-                ),
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: Obx(
-                    () => ActionItem(
-                      expand: false,
-                      animation: introController.tripleAnimation,
-                      icon: const Icon(FontAwesomeIcons.b, color: Colors.white),
-                      selectIcon: const Icon(FontAwesomeIcons.b),
-                      onTap: introController.actionCoinVideo,
-                      selectStatus: introController.hasCoin,
-                      semanticsLabel: '投币',
-                    ),
-                  ),
-                ),
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: Obx(
-                    () => ActionItem(
-                      expand: false,
-                      animation: introController.tripleAnimation,
-                      icon: const Icon(
-                        FontAwesomeIcons.star,
-                        color: Colors.white,
-                      ),
-                      selectIcon: const Icon(FontAwesomeIcons.solidStar),
-                      onTap: () => introController.showFavBottomSheet(context),
-                      onLongPress: () => introController.showFavBottomSheet(
-                        context,
-                        isLongPress: true,
-                      ),
-                      selectStatus: introController.hasFav.value,
-                      semanticsLabel: '收藏',
-                    ),
-                  ),
-                ),
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: ActionItem(
-                    expand: false,
-                    icon: const Icon(CustomIcons.download, color: Colors.white),
-                    onTap: () => videoDetailCtr.onDownload(context),
-                    text: '缓存',
-                    semanticsLabel: '缓存',
-                  ),
-                ),
-                SizedBox(
-                  width: btnWidth,
-                  height: btnHeight,
-                  child: ActionItem(
-                    expand: false,
-                    icon: const Icon(
-                      FontAwesomeIcons.shareFromSquare,
-                      color: Colors.white,
-                    ),
-                    onTap: () => introController.actionShareVideo(context),
-                    semanticsLabel: '分享',
-                  ),
-                ),
-              ],
-            ),
-        ],
+      padding: const .symmetric(vertical: 12),
+      child: HeaderLayout(
+        leading: _buildLeading(),
+        title: title,
+        subtitle: subtitle,
+        actions: _buildActions(isFSOrPip),
+        subactions: showFSActionItem ? _buildSubactions() : null,
       ),
     );
   }

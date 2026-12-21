@@ -17,12 +17,14 @@ import 'package:PiliPlus/services/download/download_service.dart';
 import 'package:PiliPlus/services/logger.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/cache_manager.dart';
+import 'package:PiliPlus/utils/cdn_node_store.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/desktop/calc_window_position.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/extension/core_palettes_ext.dart';
 import 'package:PiliPlus/utils/extension/theme_ext.dart';
 import 'package:PiliPlus/utils/font_utils.dart';
+import 'package:PiliPlus/utils/global_data.dart';
 import 'package:PiliPlus/utils/ios/foldable_helper.dart';
 import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
@@ -36,6 +38,7 @@ import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/theme_utils.dart';
 import 'package:PiliPlus/utils/utils.dart';
+import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:catcher_2/catcher_2.dart';
 import 'package:collection/collection.dart';
 import 'package:dynamic_color/dynamic_color.dart' show DynamicColorPlugin;
@@ -97,9 +100,10 @@ Future<void> _initAppPath() async {
 void main() async {
   ScaledWidgetsFlutterBinding.ensureInitialized();
   LicenseRegistry.addLicense(() async* {
-    yield LicenseEntryWithLineBreaks([
-      'Bilibili-thread-ripper',
-    ], await rootBundle.loadString('docs/licenses/bilibili-thread-ripper.txt'));
+    yield LicenseEntryWithLineBreaks(
+      ['Bilibili-thread-ripper'],
+      await rootBundle.loadString('docs/licenses/bilibili-thread-ripper.txt'),
+    );
   });
   MediaKit.ensureInitialized();
   await _initAppPath();
@@ -111,6 +115,9 @@ void main() async {
     DeviceUtils.exitApp();
   }
   ScaledWidgetsFlutterBinding.instance.scaleFactor = Pref.uiScale;
+  // 后台加载 CDN 节点表，设置页第一次打开就能显示节点名
+  CdnNodeStore.preload();
+  await VideoUtils.migrateStoredAkamaiNode();
   await Future.wait([
     _initDownPath(),
     _initTmpPath(),
@@ -124,6 +131,8 @@ void main() async {
 
   if (Platform.isAndroid) {
     MaxScreenSize.init();
+    // AudioService may start this Flutter engine before an Activity is
+    // attached. Keep its initialization off the UI startup critical path.
     unawaited(_setupAndroidServices());
   } else if (PlatformUtils.isMobile) {
     if (Platform.isIOS) {
@@ -138,7 +147,7 @@ void main() async {
       DialogRoute.safeAreaBuilder = IOSNativeTabBar.dialogSafeArea;
     }
     await Future.wait([
-      if (Pref.horizontalScreen) ?fullMode() else ?portraitUpMode(),
+      if (GlobalData().horizontalScreen) ?fullMode() else ?portraitUpMode(),
       setupServiceLocator(),
       if (Platform.isIOS) IOSPipHelper.init(),
       if (Platform.isIOS) IOSNativeTabBar.init(),
@@ -223,8 +232,8 @@ void main() async {
       if (useContentUnderTitleBar) window.setContentUnderTitleBar(true);
       if (Pref.isWindowMaximized) window.maximize();
       void show([_]) => window
-        ..focus()
-        ..show();
+        ..show()
+        ..focus();
       switch (WidgetsBinding.instance.schedulerPhase) {
         case .idle || .postFrameCallbacks:
           WidgetsBinding.instance.scheduleFrameCallback(show);
@@ -437,8 +446,12 @@ class MyApp extends StatelessWidget {
       );
     }
     if (PlatformUtils.isDesktop) {
-      return BackDetector(onBack: _onBack, child: child);
+      child = BackDetector(
+        onBack: _onBack,
+        child: child,
+      );
     }
+    tmpPadding = null;
     return child;
   }
 

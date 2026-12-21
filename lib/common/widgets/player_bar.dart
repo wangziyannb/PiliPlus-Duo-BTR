@@ -18,10 +18,11 @@
 import 'dart:math' as math;
 
 import 'package:PiliPlus/common/widgets/slotted_layout_helper.dart';
-import 'package:flutter/rendering.dart' show BoxHitTestResult, TransformLayer;
+import 'package:flutter/rendering.dart'
+    show BoxHitTestResult, TransformLayer, BoxParentData;
 import 'package:flutter/widgets.dart';
 
-enum PlayerBarType { left, right, title }
+enum PlayerBarType { left, right }
 
 class PlayerBar
     extends SlottedMultiChildRenderObjectWidget<PlayerBarType, RenderBox> {
@@ -29,12 +30,10 @@ class PlayerBar
     super.key,
     required this.left,
     required this.right,
-    this.title,
   });
 
   final Widget left;
   final Widget right;
-  final Widget? title;
 
   @override
   RenderPlayerBar createRenderObject(BuildContext context) {
@@ -45,7 +44,6 @@ class PlayerBar
   Widget? childForSlot(slot) => switch (slot) {
     .left => left,
     .right => right,
-    .title => title,
   };
 
   @override
@@ -58,7 +56,6 @@ class RenderPlayerBar extends RenderBox
         SlottedLayoutMixin<PlayerBarType> {
   RenderBox get left => childForSlot(.left)!;
   RenderBox get right => childForSlot(.right)!;
-  RenderBox? get title => childForSlot(.title);
 
   @override
   Iterable<PlayerBarType> get slots => PlayerBarType.values;
@@ -70,41 +67,37 @@ class RenderPlayerBar extends RenderBox
     _transform = null;
     final maxWidth = constraints.maxWidth;
 
-    // Measure the buttons and clock together. A title only gets the space left
-    // between them, even if the buttons need to scale down on a narrow player.
-    final c = constraints.copyWith(minWidth: 0, maxWidth: .infinity);
+    final c = constraints.copyWith(maxWidth: .infinity);
     final left = this.left..layout(c, parentUsesSize: true);
     final right = this.right..layout(c, parentUsesSize: true);
-    final totalWidth = left.size.width + right.size.width;
-    var height = math.max(left.size.height, right.size.height);
 
-    final title = this.title;
-    if (title != null) {
-      title.layout(
-        BoxConstraints(maxWidth: math.max(0, maxWidth - totalWidth)),
-        parentUsesSize: true,
-      );
-      height = math.max(height, title.size.height);
-      setOffset(
-        title,
-        Offset(left.size.width, (height - title.size.height) / 2),
-      );
-    }
+    final leftSize = left.size;
+    final rightSize = right.size;
+
+    final leftParentData = left.parentData as BoxParentData;
+    final rightParentData = right.parentData as BoxParentData;
+
+    final leftWidth = leftSize.width;
+    final rightWidth = rightSize.width;
+    final totalWidth = leftWidth + rightWidth;
+    final height = math.max(leftSize.height, rightSize.height);
     size = constraints.constrainDimensions(maxWidth, height);
-    setOffset(left, Offset(0, (height - left.size.height) / 2));
-    setOffset(
-      right,
-      Offset(
-        math.max(maxWidth, totalWidth) - right.size.width,
-        (height - right.size.height) / 2,
-      ),
-    );
 
-    if (totalWidth > maxWidth) {
+    leftParentData.offset = Offset(0.0, (height - leftSize.height) / 2);
+    if (totalWidth <= maxWidth) {
+      rightParentData.offset = Offset(
+        maxWidth - rightWidth,
+        (height - rightSize.height) / 2,
+      );
+    } else {
       final scale = maxWidth / totalWidth;
       _transform = Matrix4.identity()
         ..translateByDouble(0.0, height * (1 - scale) / 2, 0.0, 1.0)
         ..scaleByDouble(scale, scale, scale, 1.0);
+      rightParentData.offset = Offset(
+        leftWidth,
+        (height - rightSize.height) / 2,
+      );
     }
   }
 
@@ -145,8 +138,11 @@ class RenderPlayerBar extends RenderBox
   void applyPaintTransform(RenderBox child, Matrix4 transform) {
     final Offset offset = getOffset(child);
     if (_transform != null) {
-      transform.multiply(_transform!);
+      transform
+        ..translateByDouble(offset.dx * _transform!.storage[0], offset.dy, 0, 1)
+        ..multiply(_transform!);
+    } else {
+      transform.translateByDouble(offset.dx, offset.dy, 0, 1);
     }
-    transform.translateByDouble(offset.dx, offset.dy, 0, 1);
   }
 }

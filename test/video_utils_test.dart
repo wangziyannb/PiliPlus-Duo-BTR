@@ -8,7 +8,10 @@ void main() {
   const mcdnUrl =
       'https://1.2.3.4:8443/upgcxcode/1/2/video.m4s?os=mcdn&sign=abc%2Bdef';
 
-  setUp(() => VideoUtils.disableAudioCDN = true);
+  setUp(() {
+    VideoUtils.customCDNUrl = null;
+    VideoUtils.disableAudioCDN = true;
+  });
   tearDown(() => VideoUtils.disableAudioCDN = false);
 
   test('uses the original mirror URL for the backup CDN', () {

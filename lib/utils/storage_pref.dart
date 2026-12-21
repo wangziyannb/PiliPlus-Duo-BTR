@@ -4,6 +4,7 @@ import 'package:PiliPlus/common/widgets/gesture/horizontal_drag_gesture_recogniz
     show deviceTouchSlop;
 import 'package:PiliPlus/common/widgets/pair.dart';
 import 'package:PiliPlus/http/constants.dart';
+import 'package:PiliPlus/http/sponsor_block_api.dart';
 import 'package:PiliPlus/models/common/bar_hide_type.dart';
 import 'package:PiliPlus/models/common/dynamic/dynamic_badge_mode.dart';
 import 'package:PiliPlus/models/common/dynamic/dynamics_type.dart';
@@ -16,6 +17,7 @@ import 'package:PiliPlus/models/common/msg/msg_unread_type.dart';
 import 'package:PiliPlus/models/common/nav_bar_config.dart';
 import 'package:PiliPlus/models/common/rcmd_source.dart';
 import 'package:PiliPlus/models/common/reply/reply_sort_type.dart';
+import 'package:PiliPlus/models/common/sponsor_block/default_skip_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models/common/super_chat_type.dart';
@@ -60,12 +62,8 @@ abstract final class Pref {
   static UserInfoData? get userInfoCache =>
       GStorage.userInfo.get('userInfoCache');
 
-  static List<double> get dynamicDetailRatio => List<double>.from(
-    _setting.get(
-      SettingBoxKey.dynamicDetailRatio,
-      defaultValue: const [60.0, 40.0],
-    ),
-  );
+  static double get dynamicDetailRatioV2 =>
+      _setting.get(SettingBoxKey.dynamicDetailRatioV2, defaultValue: 0.6);
 
   static Set<int> get blackMids =>
       _localCache.get(LocalCacheKey.blackMids, defaultValue: <int>{});
@@ -125,7 +123,7 @@ abstract final class Pref {
     final list = _setting.get(SettingBoxKey.blockSettings) as List?;
     if (list == null || list.length > SegmentType.values.length) {
       return SegmentType.values
-          .map((i) => Pair(first: i, second: SkipType.skipOnce))
+          .map((i) => Pair(first: i, second: i.defaultSkipType))
           .toList();
     }
     return SegmentType.values
@@ -134,7 +132,7 @@ abstract final class Pref {
             first: item,
             second: item.index < list.length
                 ? .values[list[item.index]]
-                : .skipOnce,
+                : item.defaultSkipType,
           ),
         )
         .toList();
@@ -291,6 +289,11 @@ abstract final class Pref {
     return CDNService.backupUrl;
   }
 
+  static String? get customCDNUrl {
+    final value = _setting.get(SettingBoxKey.customCDNUrl);
+    return value is String && value.isNotEmpty ? value : null;
+  }
+
   static bool get threadRipperEnabled =>
       _setting.get(SettingBoxKey.threadRipperEnabled, defaultValue: true);
   // 剧集加速 (upstream 2026.10.8.1): on unless switched off.
@@ -388,23 +391,37 @@ abstract final class Pref {
   static bool get blockToast =>
       _setting.get(SettingBoxKey.blockToast, defaultValue: true);
 
-  static String get blockServer {
-    String server = _setting.get(
-      SettingBoxKey.blockServer,
-      defaultValue: HttpString.sponsorBlockBaseUrl,
-    );
-    // 末尾的 / 会让请求变成 //api/...，服务器返回 404
+  /// 整理用户填的空降助手地址：去掉首尾空白和末尾的 /（会让请求变成
+  /// //api/...，服务器返回 404），没写协议时补上 https://
+  static String normalizeBlockServer(String server) {
+    server = server.trim();
     while (server.endsWith('/')) {
       server = server.substring(0, server.length - 1);
     }
+    if (server.isNotEmpty && !server.contains('://')) {
+      server = 'https://$server';
+    }
+    return server;
+  }
+
+  static String get blockServer {
+    final server = normalizeBlockServer(
+      _setting.get(
+        SettingBoxKey.blockServer,
+        defaultValue: SponsorBlockApi.server,
+      ),
+    );
     if (server.isEmpty || server == HttpString.deadSponsorBlockBaseUrl) {
-      return HttpString.sponsorBlockBaseUrl;
+      return SponsorBlockApi.server;
     }
     return server;
   }
 
   static bool get blockTrack =>
       _setting.get(SettingBoxKey.blockTrack, defaultValue: !kDebugMode);
+
+  static bool get blockMirrorFallback =>
+      _setting.get(SettingBoxKey.blockMirrorFallback, defaultValue: true);
 
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);

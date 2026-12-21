@@ -1,10 +1,10 @@
 import 'dart:io';
 
-import 'package:PiliPlus/common/widgets/player_bar.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart';
+import 'package:PiliPlus/pages/video/widgets/header_layout.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/inline_clock_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/widgets/app_bar_ani.dart';
@@ -37,6 +37,11 @@ class _Player extends Fake implements PlPlayerController {
 }
 
 class _Video extends Fake implements VideoDetailController {
+  _Video(this.toolbarAnimCtr);
+  @override
+  final AnimationController toolbarAnimCtr;
+  @override
+  VoidCallback? onShowSettingSheet;
   @override
   bool isFileSource = false;
   @override
@@ -63,7 +68,6 @@ void main() {
   late _Player player;
   late _Video video;
   late AnimationController animation;
-  late GlobalKey<HeaderControlState> header;
   late int batteryReads;
   final clock = find.byWidgetPredicate(
     (w) => w is Text && (w.semanticsLabel?.startsWith('当前时间 ') ?? false),
@@ -78,12 +82,16 @@ void main() {
     expect(rect.center.dy, closeTo(homeRect.center.dy, 0.01));
     expect(rect.left, greaterThan(homeRect.right));
     expect(rect.right, lessThan(tester.getRect(find.byTooltip('听音频')).left));
-    expect(tester.getSize(find.byType(PlayerBar)).height, 34);
+    final bar = tester.getRect(find.byType(HeaderLayout));
+    expect(bar.height, 34);
+    expect(
+      tester.getRect(find.byTooltip('更多设置')).right,
+      closeTo(bar.right, 0.01),
+    );
     for (final button in find.byType(IconButton).evaluate()) {
-      expect(
-        rect.overlaps(tester.getRect(find.byWidget(button.widget))),
-        isFalse,
-      );
+      final buttonRect = tester.getRect(find.byWidget(button.widget));
+      expect(rect.overlaps(buttonRect), isFalse);
+      expect(bar.contains(buttonRect.center), isTrue);
     }
   }
 
@@ -100,9 +108,12 @@ void main() {
   setUp(() async {
     await GStorage.setting.clear();
     player = _Player();
-    video = _Video();
-    header = GlobalKey<HeaderControlState>();
-    animation = AnimationController(vsync: const TestVSync(), value: 1);
+    animation = AnimationController(
+      vsync: const TestVSync(),
+      duration: const Duration(milliseconds: 100),
+      value: 1,
+    );
+    video = _Video(animation);
     Get.put<UgcIntroController>(_Intro(), tag: tag);
     batteryReads = 0;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -130,6 +141,8 @@ void main() {
         alignment: Alignment.topCenter,
         child: MediaQuery(
           data: MediaQueryData(
+            // 分栏时播放器可比整块横屏窄，方向由整块屏幕决定。
+            size: portrait ? Size(width, width + 200) : const Size(890, 626),
             alwaysUse24HourFormat: use24h,
             viewPadding: EdgeInsets.only(right: sideInset),
           ),
@@ -137,12 +150,10 @@ void main() {
             width: width,
             child: ClipRect(
               child: AppBarAni(
-                controller: animation,
+                toolbarAnimCtr: animation,
                 isTop: true,
                 removeSafeArea: false,
                 child: HeaderControl(
-                  key: header,
-                  isPortrait: portrait,
                   hidesSystemClock: hidden,
                   controller: player,
                   videoDetailCtr: video,
@@ -180,7 +191,7 @@ void main() {
       expect(tester.widget<Text>(clock).data, matches(RegExp(r'^\d\d:\d\d$')));
       expectInlinePosition(tester);
       final rect = tester.getRect(clock);
-      final bar = tester.getRect(find.byType(PlayerBar));
+      final bar = tester.getRect(find.byType(HeaderLayout));
       expect(bar.contains(rect.center), isTrue);
       expect(rect.right, lessThanOrEqualTo(bar.right));
       expect(tester.takeException(), isNull);
@@ -207,14 +218,10 @@ void main() {
     );
     final frame = tester.getRect(find.byType(AppBarAni));
     player.showControls.value = false;
-    header.currentState!.stopClock();
-    animation.value = 0;
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(frame.overlaps(tester.getRect(clock)), isFalse);
     player.showControls.value = true;
-    header.currentState!.startClock();
-    animation.value = 1;
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(frame.contains(tester.getCenter(clock)), isTrue);
     await tester.pumpWidget(page(width: 780));
     expect(tester.widget<Text>(clock).data, matches(RegExp(r'^\d\d:\d\d$')));
@@ -293,6 +300,34 @@ void main() {
     player.showControls.value = true;
     animation.value = 1;
     await tester.pumpWidget(page());
+    await tester.pump();
+    expect(batteryReads, 1);
+    expect(find.text('73%'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a paused player starts reading the battery only on return', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => GStorage.setting.put(
+        SettingBoxKey.inlineClockMode,
+        InlineClockMode.timeAndBattery.name,
+      ),
+    );
+    final changeState = tester.binding.handleAppLifecycleStateChanged;
+    changeState(AppLifecycleState.inactive);
+    changeState(AppLifecycleState.hidden);
+    changeState(AppLifecycleState.paused);
+    try {
+      await tester.pumpWidget(page());
+      expect(batteryReads, 0);
+    } finally {
+      changeState(AppLifecycleState.hidden);
+      changeState(AppLifecycleState.inactive);
+      changeState(AppLifecycleState.resumed);
+    }
+    await tester.pump();
     await tester.pump();
     expect(batteryReads, 1);
     expect(find.text('73%'), findsOneWidget);
