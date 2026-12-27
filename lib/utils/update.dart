@@ -6,14 +6,15 @@ import 'package:PiliPlus/http/api.dart';
 import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/utils/accounts/account.dart';
+import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -22,6 +23,9 @@ abstract final class Update {
   static const _androidApkInstaller = MethodChannel(
     'com.example.piliplus/apk_installer',
   );
+
+  /// 「发现新版本」对话框的标记。它不是路由，要靠标记才知道是否开着
+  static const dialogTag = 'update';
 
   // 检查更新
   static Future<void> checkUpdate([bool isAuto = true]) async {
@@ -65,90 +69,92 @@ abstract final class Update {
         return;
       } else {
         SmartDialog.show(
+          tag: dialogTag,
           animationType: SmartAnimationType.centerFade_otherSlide,
-          builder: (context) {
-            final colorScheme = ColorScheme.of(context);
-            Widget downloadBtn(String text, {String? ext}) => TextButton(
-              onPressed: () => onDownload(data, ext: ext),
-              child: Text(text),
-            );
-            return AlertDialog(
-              title: const Text('🎉 发现新版本 '),
-              content: SizedBox(
-                height: 280,
-                child: SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${data['name'] ?? data['tag_name']}',
-                        style: const TextStyle(fontSize: 20),
-                      ),
-                      const SizedBox(height: 8),
-                      Text('${data['body']}'),
-                      TextButton(
-                        onPressed: () => PageUtils.launchURL(
-                          '${Constants.sourceCodeUrl}/commits/${Constants.sourceCodeBranch}',
-                        ),
-                        child: Text(
-                          "点此查看完整更新(即commit)内容",
-                          style: TextStyle(color: colorScheme.primary),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              actions: [
-                if (isAuto)
-                  TextButton(
-                    onPressed: () {
-                      SmartDialog.dismiss();
-                      GStorage.setting.put(SettingBoxKey.autoUpdate, false);
-                    },
-                    child: Text(
-                      '不再提醒',
-                      style: TextStyle(color: colorScheme.outline),
-                    ),
-                  ),
-                TextButton(
-                  onPressed: () {
-                    SmartDialog.dismiss();
-                    GStorage.setting.put(
-                      SettingBoxKey.skippedUpdateVersion,
-                      skipKey,
-                    );
-                    SmartDialog.showToast('已跳过 $skipKey，有更新的版本时再提醒');
-                  },
-                  child: Text(
-                    '跳过此版本',
-                    style: TextStyle(color: colorScheme.outline),
-                  ),
-                ),
-                TextButton(
-                  onPressed: SmartDialog.dismiss,
-                  child: Text(
-                    '取消',
-                    style: TextStyle(color: colorScheme.outline),
-                  ),
-                ),
-                if (Platform.isWindows) ...[
-                  downloadBtn('zip', ext: 'zip'),
-                  downloadBtn('exe', ext: 'exe'),
-                ] else if (Platform.isLinux) ...[
-                  downloadBtn('rpm', ext: 'rpm'),
-                  downloadBtn('deb', ext: 'deb'),
-                  downloadBtn('targz', ext: 'tar.gz'),
-                ] else
-                  downloadBtn(Platform.isAndroid ? '更新' : '下载'),
-              ],
-            );
-          },
+          builder: (context) => buildDialog(context, data, isAuto: isAuto),
         );
       }
     } catch (e) {
       if (kDebugMode) debugPrint('failed to check update: $e');
     }
+  }
+
+  /// 「发现新版本」对话框。SmartDialog 画在自己的浮层里，不经过 [DialogRoute]，
+  /// 要自己套上同一套安全区规则，免得伸进 iPhone Duo 的竖状态栏
+  @visibleForTesting
+  static Widget buildDialog(
+    BuildContext context,
+    Map data, {
+    required bool isAuto,
+  }) {
+    final skipKey = '${data['tag_name']}';
+    final colorScheme = ColorScheme.of(context);
+    Widget downloadBtn(String text, {String? ext}) => TextButton(
+      onPressed: () => onDownload(data, ext: ext),
+      child: Text(text),
+    );
+    return IOSNativeTabBar.dialogSafeArea(
+      context,
+      AlertDialog(
+        title: const Text('🎉 发现新版本 '),
+        content: SizedBox(
+          height: 280,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${data['name'] ?? skipKey}',
+                  style: const TextStyle(fontSize: 20),
+                ),
+                const SizedBox(height: 8),
+                Text('${data['body']}'),
+                TextButton(
+                  onPressed: () => PageUtils.launchURL(
+                    '${Constants.sourceCodeUrl}/commits/${Constants.sourceCodeBranch}',
+                  ),
+                  child: Text(
+                    "点此查看完整更新(即commit)内容",
+                    style: TextStyle(color: colorScheme.primary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          if (isAuto)
+            TextButton(
+              onPressed: () {
+                SmartDialog.dismiss();
+                GStorage.setting.put(SettingBoxKey.autoUpdate, false);
+              },
+              child: Text('不再提醒', style: TextStyle(color: colorScheme.outline)),
+            ),
+          TextButton(
+            onPressed: () {
+              SmartDialog.dismiss();
+              GStorage.setting.put(SettingBoxKey.skippedUpdateVersion, skipKey);
+              SmartDialog.showToast('已跳过 $skipKey，有更新的版本时再提醒');
+            },
+            child: Text('跳过此版本', style: TextStyle(color: colorScheme.outline)),
+          ),
+          TextButton(
+            onPressed: SmartDialog.dismiss,
+            child: Text('取消', style: TextStyle(color: colorScheme.outline)),
+          ),
+          if (Platform.isWindows) ...[
+            downloadBtn('zip', ext: 'zip'),
+            downloadBtn('exe', ext: 'exe'),
+          ] else if (Platform.isLinux) ...[
+            downloadBtn('rpm', ext: 'rpm'),
+            downloadBtn('deb', ext: 'deb'),
+            downloadBtn('targz', ext: 'tar.gz'),
+          ] else
+            downloadBtn(Platform.isAndroid ? '更新' : '下载'),
+        ],
+      ),
+    );
   }
 
   /// 本维护版的 Release 只有 iOS 安装包（[Api.latestApp] 对所有平台都指向

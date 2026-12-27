@@ -1,7 +1,7 @@
 import 'dart:async' show StreamController, StreamSubscription, Timer;
 import 'dart:convert' show ascii, utf8;
-import 'dart:io' show Platform;
-import 'dart:math' show max, min;
+import 'dart:io' show File, Platform;
+import 'dart:math' show max, min, pow;
 import 'dart:ui' as ui;
 
 import 'package:PiliPlus/common/assets.dart';
@@ -27,6 +27,7 @@ import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/mpv_plan.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
+import 'package:PiliPlus/plugin/pl_player/models/source_renewer.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
 import 'package:PiliPlus/plugin/pl_player/subtitle_cues.dart';
 import 'package:PiliPlus/plugin/pl_player/system_player.dart';
@@ -62,7 +63,7 @@ import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:archive/archive.dart' show getCrc32;
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:easy_debounce/easy_throttle.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter/services.dart'
     show DeviceOrientation, HapticFeedback, KeyDownEvent;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
@@ -81,6 +82,13 @@ import 'package:window_manager/window_manager.dart';
 
 typedef PlayCallback = Future<void>? Function();
 typedef PlayOwner = ({String tag, Type? type});
+
+typedef PlaybackRecovery = Future<bool>? Function(
+  SourceStart start, {
+  required bool proxyLost,
+  required bool earlyEnd,
+  required bool refused,
+});
 
 class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Player? _videoPlayerController;
@@ -104,6 +112,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// [setDataSource]'s `mpvPlan`, asked whenever mpv is about to open the
   /// video (iOS: HDR and Dolby Vision, see [MpvPlan]).
   MpvPlanner? _mpvPlanner;
+
+  /// [setDataSource]'s `onSourceExpired`: only the video page has one, for
+  /// online videos.
+  SourceRenewer? _onSourceExpired;
+  PlaybackRecovery? _onPlaybackInterrupted;
 
   // Position / buffer of whichever engine plays, for code that used to listen
   // to mpv's streams directly (e.g. SponsorBlock).
@@ -175,9 +188,21 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   int get positionInMilliseconds => currentPosition.inMilliseconds;
 
   /// Playback position of whichever engine is active.
-  Duration get currentPosition => usingSystemPlayer.value
+  Duration get currentPosition => _isHeld
+      ? _pendingStart!.position ?? Duration.zero
+      : usingSystemPlayer.value
       ? _systemPlayer!.currentPosition
       : videoPlayerController?.state.position ?? Duration.zero;
+
+  /// Where the source was last asked to play from. An engine stays at zero
+  /// until it has opened the source, so also when it cannot.
+  Duration _startPosition = Duration.zero;
+
+  /// Where to go on when the source has to be opened again.
+  Duration get resumePosition {
+    final position = currentPosition;
+    return position > Duration.zero ? position : _startPosition;
+  }
 
   bool get _enginePlaying => usingSystemPlayer.value
       ? _systemPlayer!.isPlaying
@@ -443,6 +468,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   late bool _isAutoEnterPip = false;
   bool get isAutoEnterPip => _isAutoEnterPip;
+  @visibleForTesting
+  set debugIsAutoEnterPip(bool value) => _isAutoEnterPip = value;
 
   static bool get _isCurrVideoPage {
     final routing = Get.routing;
@@ -484,6 +511,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
+  /// The native view of the system player exists now. Its PiP needs that view,
+  /// which comes a frame or two after playback started, so arming auto-enter in
+  /// [_onPlayingChanged] failed.
+  void onSystemViewCreated(SystemPlayer player) {
+    if (_isAutoEnterPip &&
+        usingSystemPlayer.value &&
+        player == _systemPlayer &&
+        playerStatus.isPlaying &&
+        _isCurrVideoPage) {
+      enterPip(autoEnter: true);
+    }
+  }
+
   void _disableAutoEnterPip() {
     if (_isAutoEnterPip) {
       if (Platform.isIOS) {
@@ -517,6 +557,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // 弹幕相关配置
   late final enableTapDm = PlatformUtils.isMobile && Pref.enableTapDm;
+  late final enableTwoFingerDoubleTapDm =
+      PlatformUtils.isMobile && Pref.enableTwoFingerDoubleTapDm;
   late RuleFilter filters = Pref.danmakuFilterRule;
   // 关联弹幕控制器
   DanmakuController<DanmakuExtra>? danmakuController;
@@ -718,7 +760,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _orientationListener = null;
   }
 
-  void _onOrientationChanged(OrientationParams param) {
+  @visibleForTesting
+  void onOrientationChanged(OrientationParams param) {
     _orientation = param.orientation;
     if (Platform.isIOS && !visible) return;
     if (controlsLock.value) return;
@@ -732,6 +775,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             orientation == .portraitDown)) {
       return;
     }
+    final horizontalScreen = this.horizontalScreen;
+    // 内屏不认方向锁，写了只会让合上后的外屏先按它转，所以保持放开
+    if (horizontalScreen && !isFullScreen && IOSFoldableHelper.isInnerDisplay) {
+      fullMode();
+      return;
+    }
     switch (orientation) {
       case .portraitUp:
         if (!horizontalScreen && !_isVertical && isFullScreen) {
@@ -742,21 +791,53 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           portraitUpMode();
         }
       case .portraitDown:
-        if (!horizontalScreen) return;
+        // iPhone 不支持倒置（Info.plist），锁成倒置和支持的方向没有交集
+        if (!horizontalScreen || IOSFoldableHelper.isIPhone) return;
         portraitDownMode();
       case .landscapeLeft:
         if (!horizontalScreen && !isFullScreen) {
-          triggerFullScreen(orientation: orientation, isManualFS: false);
+          _autoEnterFullScreen(orientation);
         } else {
           landscapeLeftMode();
         }
       case .landscapeRight:
         if (!horizontalScreen && !isFullScreen) {
-          triggerFullScreen(orientation: orientation, isManualFS: false);
+          _autoEnterFullScreen(orientation);
         } else {
           landscapeRightMode();
         }
     }
+  }
+
+  /// 上次由朝向事件自动进全屏的时间
+  DateTime? _autoFullScreenAt;
+
+  Future<void> _autoEnterFullScreen(DeviceOrientation orientation) async {
+    // 刚开合时朝向值变了，不是用户转了手机：合上后只回到竖屏
+    if (IOSFoldableHelper.isFoldSettling) return;
+    // 被别的页面盖住时，全屏会把眼前的页面转成横屏。current 只跟着页面走，
+    // 视频页上开着对话框、底部弹窗时照常
+    if (!_isVideoPage(Get.routing.current)) return;
+    _autoFullScreenAt = DateTime.now();
+    await triggerFullScreen(orientation: orientation, isManualFS: false);
+    // 进全屏的途中开合了，那时 [cancelAutoFullScreen] 还没有全屏可退
+    if (IOSFoldableHelper.isFoldSettling) cancelAutoFullScreen();
+  }
+
+  /// 开合时朝向值可能比窗口尺寸先变，被当成转了手机。[IOSFoldableHelper]
+  /// 发现开合后，用它退出刚自动进的全屏。返回是否退出了
+  bool cancelAutoFullScreen() {
+    final at = _autoFullScreenAt;
+    if (at == null ||
+        isManualFS ||
+        !isFullScreen.value ||
+        DateTime.now().difference(at) >= IOSFoldableHelper.foldSettleDuration) {
+      return false;
+    }
+    _autoFullScreenAt = null;
+    // 传入方向，全屏方向为【不改变当前方向】时也会恢复方向
+    triggerFullScreen(status: false, orientation: .portraitUp);
+    return true;
   }
 
   // 添加一个私有构造函数
@@ -767,7 +848,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             checkIsAutoRotate: checkIsAutoRotate,
             angleDegrees: Platform.isAndroid ? Pref.angleDegrees : null,
           )
-          .listen(_onOrientationChanged);
+          .listen(onOrientationChanged);
     }
 
     if (!Accounts.heartbeat.isLogin || Pref.historyPause) {
@@ -803,6 +884,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   bool _processing = false;
   bool get processing => _processing;
+  @visibleForTesting
+  bool get debugAutoPlay => _autoPlay;
 
   /// 每次 [setDataSource] 加一。较早的调用被较新的取代后（例如快速切换视频），
   /// 不再去改播放器状态，以免旧视频盖掉新视频。
@@ -839,16 +922,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     int? rotate,
     SystemPlayerSource? systemSource,
     MpvPlanner? mpvPlan,
-    // When the playurls in [dataSource] were fetched, and how to fetch new
-    // ones and reopen at a position; see [_refreshPlayUrlIfStale].
-    DateTime? playUrlFetchedAt,
-    Future<void> Function(Duration position)? refreshPlayUrl,
+    SourceRenewer? onSourceExpired,
+    PlaybackRecovery? onPlaybackInterrupted,
   }) async {
     final gen = ++_sourceGen;
-    _ripperGeneration++;
-    _ripperProxy?.close();
-    _ripperProxy = null;
+    _closeRipperProxy();
     bool isStale() => gen != _sourceGen;
+    _setPendingStart(null);
     try {
       _processing = true;
       this.isLive = isLive;
@@ -857,11 +937,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       this.height = height;
       this.dataSource = dataSource;
       _autoPlay = autoplay;
-      _playUrlFetchedAt = isLive ? null : playUrlFetchedAt;
-      _refreshPlayUrl = refreshPlayUrl;
-      _playUrlRefused = false;
-      _refreshingPlayUrl = false;
-      _ripperLost = false;
+      _onPlaybackInterrupted = onPlaybackInterrupted;
       // 初始化数据加载状态
       dataStatus.value = DataStatus.loading;
       // 初始化全屏方向
@@ -888,6 +964,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _lastRotate = rotate;
       _onInit = onInit;
       _mpvPlanner = mpvPlan;
+      _onSourceExpired = onSourceExpired;
+      _startPosition = seekTo ?? Duration.zero;
       // 配置Player 音轨、字幕等等
       if (systemSource == null ||
           !await _openSystemPlayer(systemSource, seekTo, gen)) {
@@ -895,6 +973,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         // the newer video's load.
         if (isStale()) return;
         final failure = systemSource == null ? null : _systemFailureNote;
+        // mpv could not open an expired URL either.
+        if (failure != null) {
+          if (_renewSource(resume: autoplay) case final renewing?) {
+            final start = await renewing;
+            if (start == null || isStale()) return;
+            _autoPlay = start.play;
+            seekTo = start.position;
+          }
+        }
         // A system player that tried this video may have read its stream,
         // so it closes after the plan; an earlier video's closes now.
         final tried = systemSource == null ? null : _systemPlayer;
@@ -963,6 +1050,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   RipperRangeProxy? _ripperProxy;
 
+  void _closeRipperProxy() {
+    _ripperGeneration++;
+    _ripperProxy?.close();
+    _ripperProxy = null;
+    _ripperLost = false;
+    _playUrlRefused = false;
+  }
+
   String get ripperPlaybackInfo {
     final proxy = _ripperProxy;
     if (proxy == null) return isFileSource ? '本地文件' : '直连';
@@ -977,60 +1072,27 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // buffering ends.
   bool _ripperRestarting = false;
 
-  // Playurls carry a `deadline=` two hours after they are fetched; the CDN
-  // then refuses every new request for them. mpv cannot reconnect or seek in
-  // such a track and takes the error as its end: the picture freezes while
-  // the audio plays on, or the other way round. Fetch new ones first.
-  static const _playUrlLifetime = Duration(minutes: 110);
-  DateTime? _playUrlFetchedAt;
-  Future<void> Function(Duration position)? _refreshPlayUrl;
   bool _playUrlRefused = false;
-  bool _refreshingPlayUrl = false;
-  // The ripper proxy lost its port; only a new proxy serves the media again.
   bool _ripperLost = false;
 
-  /// Fetches new playurls and reopens at [position] when the current ones
-  /// have expired, the CDN refused them or the proxy serving them is gone.
-  /// Returns whether a refresh is pending, in which case the caller must not
-  /// play the old ones.
-  ///
-  /// Paused, the position listeners keep [position] until the reopen. Left
-  /// playing, the buffer covers the fetch and the reopen continues from where
-  /// playback has got to by then.
-  bool _refreshPlayUrlIfStale(Duration position, {bool pause = true}) {
-    final fetchedAt = _playUrlFetchedAt;
-    if (fetchedAt == null) return false;
-    if (!_refreshingPlayUrl &&
-        !_playUrlRefused &&
-        !_ripperLost &&
-        DateTime.now().difference(fetchedAt) < _playUrlLifetime) {
-      return false;
-    }
-    return _reloadAt(
-      position,
-      pause: pause,
-      message: _ripperLost ? '播放连接已断开，正在重新加载' : '播放地址已过期，正在刷新',
-    );
-  }
-
-  bool _reloadAt(
-    Duration position, {
-    required bool pause,
-    required String message,
+  // Route BTR failures through the same pending start as AVPlayer and mpv.
+  // A pause, seek or source change while the request runs still takes effect.
+  bool _recoverPlayback({
+    required bool resume,
+    Duration? position,
+    bool earlyEnd = false,
   }) {
-    final refresh = _refreshPlayUrl;
-    if (refresh == null) return false;
-    if (_refreshingPlayUrl) return true;
-    _refreshingPlayUrl = true;
-    if (pause) {
-      if (usingSystemPlayer.value) {
-        _systemPlayer?.pause();
-      } else {
-        _videoPlayerController?.pause();
-      }
-    }
-    SmartDialog.showToast(message);
-    refresh(position).whenComplete(() => _refreshingPlayUrl = false).ignore();
+    if (_isOpening || _onPlaybackInterrupted == null) return false;
+    // Direct streams and AVPlayer keep Duo's regular expiry window.
+    final useProxy = _ripperProxy != null || earlyEnd;
+    final renewing = _renewSource(
+      resume: resume,
+      position: position,
+      recovery: useProxy,
+      earlyEnd: earlyEnd,
+    );
+    if (renewing == null) return false;
+    _reopenUnless(renewing).ignore();
     return true;
   }
 
@@ -1038,19 +1100,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // and on resuming mpv finds the proxy's port refusing its reconnects; the
   // picture freezes, then both tracks end and autoplay moves on. Check the
   // port before mpv needs it, and listen on it again if it is gone.
-  Future<void> _reviveRipperProxy() async {
+  Future<void> _reviveRipperProxy({bool recover = true}) async {
     final proxy = _ripperProxy;
     if (proxy == null || _ripperLost) return;
     final generation = _ripperGeneration;
-    if (await proxy.revive() || generation != _ripperGeneration) return;
-    _ripperLost = true;
-    // When paused, the next play() reopens.
-    if (playerStatus.isPlaying) {
-      _refreshPlayUrlIfStale(
-        _videoPlayerController?.state.position ?? Duration.zero,
-        pause: false,
-      );
+    if (await proxy.revive() ||
+        generation != _ripperGeneration ||
+        _ripperLost) {
+      return;
     }
+    _ripperLost = true;
+    // play, seek and reopen supply their own target after this check.
+    if (recover && playerStatus.isPlaying) _recoverPlayback(resume: true);
   }
 
   /// The app is in the foreground again, maybe after being suspended.
@@ -1061,43 +1122,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // moves on to the next one. Reopen where playback stopped instead, once
   // per spot; a second early end there is taken as the real one.
   (int?, Duration)? _earlyEnd;
-  bool _recoverEarlyEnd(Player player) {
-    if (isLive || dataSource is FileSource || _refreshPlayUrl == null) {
-      return false;
-    }
-    final position = player.state.position;
-    final duration = player.state.duration;
-    if (duration <= Duration.zero ||
-        duration - position < const Duration(seconds: 5)) {
-      return false;
-    }
-    if (_refreshingPlayUrl) return true;
+  bool _recoverEarlyEnd() {
+    if (isLive || _onPlaybackInterrupted == null) return false;
+    final position = resumePosition;
     if (_earlyEnd case (final cid, final at)
         when cid == this.cid && (position - at).abs() < _earlyEndSpot) {
       return false;
     }
     _earlyEnd = (cid, position);
-    return _reloadAt(position, pause: false, message: '播放中断，正在重新加载');
+    return _recoverPlayback(resume: true, position: position, earlyEnd: true);
   }
 
   static const _earlyEndSpot = Duration(seconds: 5);
 
   void _onPlayUrlRefused() {
-    final fetchedAt = _playUrlFetchedAt;
-    // URLs fetched minutes ago have not expired, and new ones would only be
-    // refused again.
-    if (fetchedAt == null ||
-        DateTime.now().difference(fetchedAt) < const Duration(minutes: 10)) {
-      return;
-    }
     _playUrlRefused = true;
     // When paused, the next play() refreshes.
-    if (playerStatus.isPlaying) {
-      _refreshPlayUrlIfStale(
-        _videoPlayerController?.state.position ?? Duration.zero,
-        pause: false,
-      );
-    }
+    if (playerStatus.isPlaying) _recoverPlayback(resume: true);
   }
 
   String? shadersDirPath;
@@ -1198,10 +1239,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     );
 
     // >100% 的音量走 af 增益+限幅，避免直接放大 mpv volume 导致削波
-    await setVolumeCapped(
-      player,
-      PlatformUtils.isMobile ? Pref.playerVolume / 100 : volume.value,
-    );
+    await setVolumeCapped(player, _mpvVolume);
 
     assert(_videoController == null);
 
@@ -1294,9 +1332,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// has answered.
   int? _systemLoadedGen;
 
+  /// The [setDataSource] call whose source mpv last opened. mpv remembers an
+  /// older video after it stops, e.g. while the system player loads.
+  int? _mpvOpenedGen;
+
   /// When the system player last stopped by itself (not through [pause]).
   /// An error right after that is what stopped it.
   DateTime? _systemStoppedAt;
+
+  /// The system player was playing until something other than [pause] stopped
+  /// it a moment ago. iOS pauses it itself when a call or Siri interrupts,
+  /// and that may be known here before the interruption is.
+  bool get justStoppedBySystem {
+    final stoppedAt = _systemStoppedAt;
+    return usingSystemPlayer.value &&
+        // Not played to the end.
+        playerStatus.isPaused &&
+        stoppedAt != null &&
+        DateTime.now().difference(stoppedAt) < const Duration(seconds: 2);
+  }
 
   /// Why [_openSystemPlayer] could not open its source, if the user should
   /// know. Shown when mpv takes over, together with what mpv then plays
@@ -1349,6 +1403,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     _systemLoadedGen = gen;
     _systemStoppedAt = null;
+    applyPlayerVolume();
     usingSystemPlayer.value = true;
     return true;
   }
@@ -1377,18 +1432,120 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   /// The system player plays the newest source, so mpv can take over from it.
-  /// While a newer source loads, the system player still has the item that
-  /// source replaces.
+  /// While a newer source loads, or the page gets new URLs for this one, the
+  /// system player still has the item to be replaced.
   bool get _canSwitchToMpv =>
       usingSystemPlayer.value &&
       _playerCount != 0 &&
       _systemLoadedGen == _sourceGen &&
-      _movingToMpvGen != _sourceGen;
+      _movingToMpvGen != _sourceGen &&
+      _pendingStart == null;
 
   /// The [setDataSource] call whose video [_continueWithMpv] is moving to
   /// mpv. The system player still plays while mpv's playback is planned, and
   /// another error or menu pick meanwhile must not start a second move.
   int? _movingToMpvGen;
+
+  /// Set while the page gets new URLs, until it opens the video with them.
+  SourceStart? _pendingStart;
+
+  void _setPendingStart(SourceStart? start) {
+    _pendingStart?.cancelled = true;
+    _pendingStart = start;
+  }
+
+  bool get _isHeld => _pendingStart?.held ?? false;
+
+  /// [playerStatus] once the engine has stopped. It stops while the page gets
+  /// new URLs because it cannot play on; the video still opens playing.
+  PlayerStatus get _stoppedStatus =>
+      _pendingStart?.play == true ? .playing : .paused;
+
+  /// The page is about to open a video, but has to get new URLs for it first.
+  /// Until then the player still has an older video, maybe another page's:
+  /// that must not play or finish loading, and [play], [pause] and [seekTo]
+  /// are about the new one. The page then opens it as the result says, or
+  /// calls [releaseSource].
+  SourceStart holdSource({
+    required bool play,
+    Duration? position,
+    Duration? duration,
+  }) {
+    _sourceGen++;
+    _closeRipperProxy();
+    _processing = false;
+    if (_enginePlaying) _pauseEngine();
+    final start = SourceStart(play: play, position: position, held: true);
+    _setPendingStart(start);
+    playerStatus = play ? .playing : .paused;
+    dataStatus.value = .loading;
+    _startPosition = position ?? Duration.zero;
+    this.position.value = _startPosition.inSeconds;
+    if (duration != null) updateDuration(duration);
+    return start;
+  }
+
+  /// The page does not open the video of [holdSource] after all.
+  void releaseSource(SourceStart start) {
+    if (!start.held || start != _pendingStart) return;
+    _setPendingStart(null);
+    playerStatus = .paused;
+    dataStatus.value = .loaded;
+  }
+
+  /// [_pendingStart] says anew whether the video will play. The engine may have
+  /// stopped or have another video, so it does not tell.
+  void _onPendingStatus() {
+    final status = playerStatus = _stoppedStatus;
+    status.isPlaying ? _stopWakeLockTimer() : _startWakeLockTimer();
+    _updatePlaybackState();
+    for (final element in _statusListeners.toList()) {
+      element(status);
+    }
+  }
+
+  /// Has the page open the video again with new URLs if the current ones have
+  /// expired: opening those again fails, with either player. Null if they have
+  /// not. Completes with null once the page has done so or something newer
+  /// replaces the video, or with how to go on without new URLs.
+  Future<SourceStart?>? _renewSource({
+    required bool resume,
+    Duration? position,
+    bool recovery = false,
+    bool earlyEnd = false,
+  }) {
+    if (_playerCount == 0) return null;
+    assert(_pendingStart == null);
+    final start = SourceStart(
+      play: resume,
+      position: position ?? resumePosition,
+    );
+    final renewing = recovery
+        ? _onPlaybackInterrupted?.call(
+            start,
+            proxyLost: _ripperLost,
+            earlyEnd: earlyEnd,
+            refused: _playUrlRefused,
+          )
+        : _onSourceExpired?.call(start);
+    if (renewing == null) return null;
+    _setPendingStart(start);
+    // Stopped by the failure, not by the user.
+    if (resume) _onPendingStatus();
+    final status = dataStatus.value;
+    dataStatus.value = .loading;
+    return renewing
+        .catchError((Object e) {
+          if (kDebugMode) debugPrint('new URLs failed: $e');
+          return false;
+        })
+        .then((renewed) {
+          if (start == _pendingStart) _pendingStart = null;
+          if (renewed || start.cancelled) return null;
+          dataStatus.value = status;
+          return start;
+        });
+  }
 
   /// Asks [setDataSource]'s `mpvPlan` how mpv plays the current video. [system]
   /// is the system player while it still has this video (loaded, or failed
@@ -1420,7 +1577,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final plan = await _planMpv(_systemPlayer);
     if (_movingToMpvGen == gen) _movingToMpvGen = null;
     if (isStale()) return;
-    final position = currentPosition;
+    final position = _startPosition = resumePosition;
     await _closeSystemPlayer();
     if (isStale()) return;
     await _createVideoController(
@@ -1459,18 +1616,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         (audio != null && VideoUtils.usesCustomCDN(audio));
   }
 
-  /// The system player failed mid-playback: continue with mpv where it stopped.
-  Future<void> _fallbackToMpv(String error) async {
+  /// The system player failed mid-playback: continue with mpv where it
+  /// stopped. [resume]: play even if it was not playing.
+  Future<void> _fallbackToMpv(String error, {bool resume = false}) async {
     // While a newer source loads, errors come from the item it replaces; the
     // load itself reports a failure of the new one.
     if (!_canSwitchToMpv) return;
     if (kDebugMode) debugPrint('system player error: $error');
     // Keep playing only if it was playing, or the error just stopped it.
     final stoppedAt = _systemStoppedAt;
-    final resume =
+    resume =
+        resume ||
         playerStatus.isPlaying ||
         (stoppedAt != null &&
             DateTime.now().difference(stoppedAt) < const Duration(seconds: 1));
+    if (_renewSource(resume: resume) case final renewing?) {
+      final start = await renewing;
+      if (start == null || !_canSwitchToMpv) return;
+      resume = start.play;
+    }
     await _continueWithMpv(
       resume: resume,
       note: '系统播放器出错，已改用内置播放器\n$error',
@@ -1499,6 +1663,29 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       player.error.listen(_fallbackToMpv),
       player.fastForward.listen(_onSystemFastForward),
     ];
+  }
+
+  /// Plays [source] with [player] as if [setDataSource] had loaded it.
+  @visibleForTesting
+  void debugUseSystemPlayer(
+    SystemPlayer player,
+    SystemPlayerSource source, {
+    MpvPlanner? mpvPlan,
+    SourceRenewer? onSourceExpired,
+  }) {
+    dataSource = NetworkSource(
+      videoSource: source.video.url,
+      audioSource: source.audio?.url,
+    );
+    _systemSubscriptions?.forEach((e) => e.cancel());
+    _systemPlayer = player;
+    _systemSource = source;
+    _systemLoadedGen = _sourceGen;
+    _mpvPlanner = mpvPlan;
+    _onSourceExpired = onSourceExpired;
+    _onPlaybackInterrupted = null;
+    usingSystemPlayer.value = true;
+    _startSystemListeners(player);
   }
 
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
@@ -1551,9 +1738,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ...?plan?.extras,
     };
 
-    final generation = ++_ripperGeneration;
-    _ripperProxy?.close();
-    _ripperProxy = null;
+    _closeRipperProxy();
+    final generation = _ripperGeneration;
     String video = dataSource.videoSource;
     String? audioSource = dataSource.audioSource;
     if (!isLive &&
@@ -1575,7 +1761,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _ripperProxy = proxy;
       try {
         await proxy.start();
-        if (generation != _ripperGeneration || _playerCount == 0) {
+        if (generation != _ripperGeneration ||
+            _playerCount == 0 ||
+            (isStale?.call() ?? false)) {
           proxy.close();
           return;
         }
@@ -1589,7 +1777,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         }
       } catch (_) {
         proxy.close();
-        if (generation != _ripperGeneration || _playerCount == 0) return;
+        if (generation != _ripperGeneration ||
+            _playerCount == 0 ||
+            (isStale?.call() ?? false)) {
+          return;
+        }
         _ripperProxy = null;
         video = dataSource.videoSource;
         audioSource = dataSource.audioSource;
@@ -1614,42 +1806,91 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     assert(!isLive || seekTo == null);
     _ripperRestarting = true;
+    _mpvOpenedGen = _sourceGen;
     await player.open(
       Media(video, start: seekTo, extras: extras.isEmpty ? null : extras),
       play: false,
     );
   }
 
+  /// While a video loads, it opens by itself. Refreshing would open the
+  /// previous one again, or cancel the load of the system player.
+  bool get _isOpening =>
+      _processing || _movingToMpvGen == _sourceGen || _pendingStart != null;
+
   Future<void>? refreshPlayer() {
-    if (dataSource is FileSource) {
-      return null;
+    if (_isOpening || dataSource is FileSource) return null;
+    if (_renewSource(resume: true) case final renewing?) {
+      return _reopenUnless(renewing);
     }
+    return _reopen();
+  }
+
+  /// Opens the video again with the old URLs if the page got no new ones.
+  Future<void> _reopenUnless(Future<SourceStart?> renewing) async {
+    final start = await renewing;
+    if (start == null || _isOpening || _playerCount == 0) return;
+    await _reopen(start);
+  }
+
+  Future<void>? _reopen([SourceStart? start]) {
+    final play = start?.play ?? true;
+    // Opening it sets the engine to zero, where it stays if that fails.
+    _startPosition = start?.position ?? resumePosition;
     if (usingSystemPlayer.value) {
-      return _systemPlayer!
-          .load(
-            _systemSource!,
-            headers: systemPlayerHeaders,
-            start: currentPosition,
-            bufferSec: Pref.bufferSec,
-          )
-          .then((_) => _systemPlayer?.play());
+      return _refreshSystemPlayer(_systemPlayer!, play: play);
     }
-    if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
-      return _reopen(ctr);
+    if (_videoPlayerController case final ctr?
+        when _mpvOpenedGen == _sourceGen && ctr.current.isNotEmpty) {
+      return _reopenMpv(ctr, play: play);
     }
     return null;
   }
 
-  Future<void> _reopen(Player ctr) async {
-    // The media's proxy URLs only work while the proxy keeps its port.
+  Future<void> _reopenMpv(Player ctr, {required bool play}) async {
     final generation = _ripperGeneration;
-    await _reviveRipperProxy();
-    if (generation != _ripperGeneration || ctr.current.isEmpty) return;
-    if (_refreshPlayUrlIfStale(ctr.state.position, pause: false)) return;
+    if (_ripperProxy != null) await _reviveRipperProxy(recover: false);
+    if (generation != _ripperGeneration ||
+        _mpvOpenedGen != _sourceGen ||
+        _isOpening ||
+        _playerCount == 0 ||
+        ctr.current.isEmpty) {
+      return;
+    }
+    if (_ripperLost) {
+      // Reopening the old loopback URL could only retry a closed port.
+      _recoverPlayback(resume: play, position: _startPosition);
+      return;
+    }
     var media = ctr.current.last;
-    if (!isLive) media = media.copyWith(start: ctr.state.position);
+    if (!isLive) media = media.copyWith(start: _startPosition);
     _ripperRestarting = true;
-    return ctr.open(media, play: true);
+    return ctr.open(media, play: play);
+  }
+
+  Future<void> _refreshSystemPlayer(
+    SystemPlayer player, {
+    required bool play,
+  }) async {
+    final gen = _sourceGen;
+    final error = await player.load(
+      _systemSource!,
+      headers: systemPlayerHeaders,
+      start: _startPosition,
+      bufferSec: Pref.bufferSec,
+    );
+    // Another video or mpv took over, or another refresh cancelled this one.
+    if (gen != _sourceGen ||
+        gen == _movingToMpvGen ||
+        player != _systemPlayer ||
+        error == SystemPlayer.cancelled) {
+      return;
+    }
+    if (error != null) {
+      await _fallbackToMpv(error, resume: play);
+    } else if (play) {
+      await player.play();
+    }
   }
 
   // 开始播放
@@ -1739,8 +1980,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _subscriptions = [
       stream.playing.listen(_onPlayingChanged),
       stream.completed.listen((bool completed) {
-        if (!completed || usingSystemPlayer.value) return;
-        if (!_recoverEarlyEnd(player)) _onCompleted();
+        if (completed &&
+            !usingSystemPlayer.value &&
+            _mpvOpenedGen == _sourceGen) {
+          onMpvCompleted();
+        }
       }),
       stream.position.listen((position) {
         _ripperProxy?.autoConcurrency?.buffer(
@@ -1777,6 +2021,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       stream.error.listen((String event) {
         if (dataSource is FileSource &&
             event.startsWith("Failed to open file")) {
+          // iOS 上可以在「文件」App 里删掉缓存。画面文件没了就说明原因，
+          // 少了别的文件（例如声音）仍能播放，不提示
+          if (!File(dataSource.videoSource).existsSync()) {
+            SmartDialog.showToast('缓存的视频文件不存在，可能已被删除');
+          }
           return;
         }
         if (isLive) {
@@ -1810,6 +2059,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               //   debugPrint("_buffered.value: ${_buffered.value}");
               // }
               if (isBuffering.value && buffered.value == 0) {
+                if (_isOpening) return;
+                // 过期的地址重试也打不开，也不是节点的问题
+                if (_renewSource(resume: playerStatus.isPlaying)
+                    case final renewing?) {
+                  _reopenUnless(renewing);
+                  return;
+                }
                 // 只有出错的地址确实走了自定义节点时才提示是节点的问题
                 final customHost = _failedOnCustomCdn(event)
                     ? VideoUtils.activeCustomHost
@@ -1846,6 +2102,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // Shared by the mpv and system player listeners.
   void _onPlayingChanged(bool playing) {
+    if (_isHeld) return;
     if (playing) {
       _hwdecRecovery?.onPlaying();
       playerStatus = .playing;
@@ -1861,15 +2118,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         }
       }
     } else {
-      playerStatus = .paused;
+      playerStatus = _stoppedStatus;
       _startWakeLockTimer();
       _disableAutoEnterPip();
       _updateIOSPip();
     }
 
+    final status = playerStatus;
     // A listener may remove itself while called.
     for (final element in _statusListeners.toList()) {
-      element(playing ? .playing : .paused);
+      element(status);
     }
 
     final seconds = currentPosition.inSeconds;
@@ -1878,7 +2136,24 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
+  /// mpv 读不到后面的数据时也会当成播完了，例如地址过期后拖动进度
+  @visibleForTesting
+  void onMpvCompleted() {
+    final left = durationInMilliseconds - positionInMilliseconds;
+    if (left > 5000) {
+      // 正在重新打开，或等着新地址，不能跳到下一集
+      if (_isOpening) return;
+      if (_recoverEarlyEnd()) return;
+      if (_renewSource(resume: true) case final renewing?) {
+        _reopenUnless(renewing);
+        return;
+      }
+    }
+    _onCompleted();
+  }
+
   void _onCompleted() {
+    if (_isHeld) return;
     playerStatus = .completed;
     _startWakeLockTimer();
 
@@ -1890,6 +2165,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void _onPosition(Duration position) {
+    if (_isHeld) return;
+    if (_pendingStart case final start?
+        when playerStatus.isPlaying && !isBuffering.value) {
+      // 没等到新地址就自己接着播了，换好后从播到的地方继续。误报播完时 mpv
+      // 可能跳到片尾，不算
+      final ahead = position - (start.position ?? Duration.zero);
+      if (ahead > Duration.zero && ahead < const Duration(seconds: 2)) {
+        start.position = position;
+      }
+    }
     final posInSeconds = position.inSeconds;
 
     if (posInSeconds != this.position.value) {
@@ -1912,6 +2197,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void _onDuration(Duration duration) {
+    if (_isHeld) return;
     updateDuration(duration);
     _updateIOSPip();
   }
@@ -1924,8 +2210,42 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   void _onBuffering(bool buffering) {
     isBuffering.value = buffering;
     if (!playerStatus.isCompleted) {
-      _stopWakeLockTimer();
+      // Paused while buffering: "not buffering" comes right after the pause,
+      // and must not keep the timer from letting the screen turn off.
+      if (playerStatus.isPlaying) _stopWakeLockTimer();
       _updatePlaybackState();
+    }
+    _updateStallTimer();
+  }
+
+  @visibleForTesting
+  static const stallCheckInterval = Duration(seconds: 10);
+  Timer? _stallTimer;
+
+  /// 一直在缓冲时，隔一会儿看看地址是不是过期了：拖动、暂停很久后继续都要重新
+  /// 请求，被拒绝时播放器不一定报错，只是一直转圈
+  void _updateStallTimer() {
+    if (!isBuffering.value || _onSourceExpired == null) {
+      _stallTimer?.cancel();
+      _stallTimer = null;
+      return;
+    }
+    _stallTimer ??= Timer.periodic(stallCheckInterval, (_) {
+      if (!isBuffering.value) {
+        _updateStallTimer();
+      } else if (!_isOpening) {
+        _renewStalledSource();
+      }
+    });
+  }
+
+  Future<void> _renewStalledSource() async {
+    final start = await _renewSource(resume: playerStatus.isPlaying);
+    // 没换到就继续等。但等的时候 mpv 可能当成播完了，见 [onMpvCompleted]
+    if (start != null &&
+        !_isOpening &&
+        (_videoPlayerController?.state.completed ?? false)) {
+      await _reopen(start);
     }
   }
 
@@ -1941,14 +2261,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> seekTo(Duration position) async {
     if (_playerCount == 0) return;
     // A seek outside the buffer needs new requests. When paused, play() does.
-    final generation = _ripperGeneration;
-    await _reviveRipperProxy();
-    if (generation != _ripperGeneration || _playerCount == 0) return;
-    if (playerStatus.isPlaying && _refreshPlayUrlIfStale(position)) return;
+    if (_ripperProxy != null && !_isHeld) {
+      final generation = _ripperGeneration;
+      await _reviveRipperProxy(recover: false);
+      if (generation != _ripperGeneration || _playerCount == 0) return;
+    }
 
     _heartDuration = position.inSeconds;
+    _startPosition = position;
+    _pendingStart?.position = position;
 
     danmakuController?.clear();
+    if (_isHeld) {
+      this.position.value = position.inSeconds;
+      return;
+    }
+    if (playerStatus.isPlaying &&
+        _recoverPlayback(resume: true, position: position)) {
+      return;
+    }
     _ripperRestarting = true;
     try {
       if (usingSystemPlayer.value) {
@@ -2073,15 +2404,26 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // Also the way back from the lock screen's play button, while the app
     // stays in the background.
     final generation = _ripperGeneration;
-    await _reviveRipperProxy();
-    if (generation != _ripperGeneration || _playerCount == 0) return;
-    if (_refreshPlayUrlIfStale(repeat ? Duration.zero : currentPosition)) {
+    if (_ripperProxy != null && !_isHeld) {
+      await _reviveRipperProxy(recover: false);
+      if (generation != _ripperGeneration || _playerCount == 0) return;
+    }
+    if (_recoverPlayback(
+      resume: true,
+      position: repeat ? Duration.zero : resumePosition,
+    )) {
       return;
     }
     // repeat为true，将从头播放
     if (repeat) {
       await seekTo(Duration.zero);
       if (generation != _ripperGeneration || _playerCount == 0) return;
+    }
+
+    final start = _pendingStart?..play = true;
+    if (_isHeld) {
+      _onPendingStatus();
+      return;
     }
 
     if (usingSystemPlayer.value) {
@@ -2092,17 +2434,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     audioSessionHandler?.setActive(true);
 
-    playerStatus = .playing;
+    if (start != null && start == _pendingStart) {
+      _onPendingStatus();
+    } else {
+      playerStatus = .playing;
+    }
   }
+
+  Future<void>? _pauseEngine() => usingSystemPlayer.value
+      ? _systemPlayer!.pause()
+      : _videoPlayerController?.pause();
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
-    if (usingSystemPlayer.value) {
-      await _systemPlayer!.pause();
-    } else {
-      await _videoPlayerController?.pause();
+    final start = _pendingStart?..play = false;
+    if (!_isHeld) {
+      await _pauseEngine();
+      playerStatus = _stoppedStatus;
     }
-    playerStatus = .paused;
+    if (start != null && start == _pendingStart) _onPendingStatus();
 
     // 主动暂停时让出音频焦点
     if (!isInterrupt) {
@@ -2168,6 +2518,28 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     });
   }
 
+  double get _mpvVolume => isMuted
+      ? 0
+      : PlatformUtils.isMobile
+      ? Pref.playerVolume / 100
+      : volume.value;
+
+  /// AVPlayer 的音量是线性的，mpv 的是三次方曲线（见 [setVolumeCapped]），换算后
+  /// 两种播放器一样响。AVPlayer 最高 100%
+  double get _systemVolume =>
+      isMuted ? 0 : pow(min(Pref.playerVolume / 100, 1), 3).toDouble();
+
+  /// 按「播放器音量」和是否静音设置两种播放器。mpv 空闲时也设，换回去时才对
+  void applyPlayerVolume() {
+    setVolumeCapped(_videoPlayerController, _mpvVolume);
+    _systemPlayer?.setVolume(_systemVolume);
+  }
+
+  void setMuted(bool muted) {
+    isMuted = muted;
+    applyPlayerVolume();
+  }
+
   /// Toggle Change the videofit accordingly
   void toggleVideoFit(VideoFitType value) {
     _prefFit = videoFit.value = value;
@@ -2231,14 +2603,31 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   bool get isCompleted =>
-      (usingSystemPlayer.value
-          ? playerStatus.isCompleted
-          : videoPlayerController!.state.completed) ||
-      durationInMilliseconds - positionInMilliseconds <= 50;
+      _pendingStart == null &&
+      ((usingSystemPlayer.value
+              ? playerStatus.isCompleted
+              : videoPlayerController!.state.completed) ||
+          durationInMilliseconds - positionInMilliseconds <= 50);
+
+  void toggleDanmaku() {
+    final newVal = !enableShowDanmakuAdaptive.value;
+    enableShowDanmakuAdaptive.value = newVal;
+    if (!tempPlayerConf) {
+      setting.put(
+        isLive
+            ? SettingBoxKey.enableShowLiveDanmaku
+            : SettingBoxKey.enableShowDanmaku,
+        newVal,
+      );
+    }
+  }
 
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
-    if (!isLive && isCompleted) {
+    if (_pendingStart case final start?) {
+      // 播放器可能已经自己停了，按换好地址后播不播来切换
+      await (start.play ? pause() : play(hideControls: false));
+    } else if (!isLive && isCompleted) {
       await play(repeat: true, hideControls: false);
     } else if (_enginePlaying) {
       await pause();
@@ -2393,7 +2782,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             showSystemBar();
           }
           final foldChanged = IOSFoldableHelper.consumePendingOrientation();
-          if (orientation == null && mode == .none && !foldChanged) {
+          // 内屏全屏时写过的单一方向的锁在内屏上不起作用，合上时却会先按它转
+          if (orientation == null &&
+              mode == .none &&
+              !foldChanged &&
+              !IOSFoldableHelper.isInnerDisplay) {
             return;
           }
           await resetScreenRotation();
@@ -2523,9 +2916,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _playerCount = 0;
-    _ripperGeneration++;
-    _ripperProxy?.close();
-    _ripperProxy = null;
+    _closeRipperProxy();
     if (removeSafeArea) {
       showSystemBar();
     }
@@ -2569,6 +2960,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _positionListeners.clear();
     _statusListeners.clear();
     _stopWakeLockTimer();
+    _stallTimer?.cancel();
+    _onSourceExpired = null;
+    _onPlaybackInterrupted = null;
+    _setPendingStart(null);
     WakelockPlus.disable();
     if (kDebugMode) {
       debugPrint('dispose player');
@@ -2650,14 +3045,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     videoShot = await VideoHttp.videoshot(bvid: bvid, cid: cid!);
   }
 
+  /// The current frame of whichever engine plays, or null if there is none.
+  /// The caller disposes it.
+  Future<ui.Image?> screenshotImage() async {
+    try {
+      return usingSystemPlayer.value
+          ? await _systemScreenshot()
+          : await videoPlayerController?.screenshot();
+    } catch (e) {
+      if (kDebugMode) debugPrint('screenshot failed: $e');
+      return null;
+    }
+  }
+
   int _screenshotState = 0;
   Future<void> takeScreenshot() async {
     if (_screenshotState > 0) return;
     _screenshotState = 1;
     SmartDialog.showToast('截图中');
-    final image = usingSystemPlayer.value
-        ? await _systemScreenshot()
-        : await videoPlayerController?.screenshot();
+    final image = await screenshotImage();
     if (image != null) {
       SmartDialog.showToast('点击弹窗或按 Enter 保存截图');
       await showDialog(
