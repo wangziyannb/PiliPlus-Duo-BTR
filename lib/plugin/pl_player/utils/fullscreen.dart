@@ -29,9 +29,16 @@ Future<void>? _setPreferredOrientations(List<DeviceOrientation> orientations) {
   if (_lastOrientation == orientations) {
     return null;
   }
-  return SystemChrome.setPreferredOrientations(orientations).then((_) {
-    _lastOrientation = orientations;
-  });
+  if (Platform.isAndroid) {
+    // 媒体预加载时 Activity 可能还没准备好，应用成功后才记住方向。
+    return SystemChrome.setPreferredOrientations(orientations).then((_) {
+      _lastOrientation = orientations;
+    });
+  }
+  // Duo 开合与旋转事件可能在系统回调前接连到达。按发出顺序记录，
+  // 否则会重复解锁，或把刚合上时需要的竖屏锁当成重复请求。
+  _lastOrientation = orientations;
+  return SystemChrome.setPreferredOrientations(orientations);
 }
 
 Future<void>? portraitUpMode() {
