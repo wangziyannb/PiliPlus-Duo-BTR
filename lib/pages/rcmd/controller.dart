@@ -79,7 +79,8 @@ class RcmdController extends CommonListController
   }
 
   @override
-  void handleListResponse(List dataList) {
+  void handleListResponse(List dataList, bool isRefresh) {
+    if (!isRefresh) return;
     if (enableSaveLastData && page == 0) {
       if (loadingState.value case Success(:final response)) {
         if (response != null && response.isNotEmpty) {
